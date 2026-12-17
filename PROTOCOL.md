@@ -1,4 +1,4 @@
-# Conduit Wire Protocol v2
+# Conduit Wire Protocol v3
 
 This document is the single source of truth shared by the Windows and Android apps.
 Both implementations MUST stay in sync with it.
@@ -26,7 +26,7 @@ whenever the app starts. Listeners de-duplicate by `deviceId`.
   "name": "Vaibhav's Galaxy",
   "type": "android",          // "android" | "windows"
   "tcpPort": 5462,
-  "protocol": 2
+  "protocol": 3
 }
 ```
 
@@ -69,8 +69,12 @@ Every decrypted payload is a JSON object with this envelope:
 | type                  | direction        | body |
 |-----------------------|------------------|------|
 | `identity`            | both (handshake) | `{ deviceId, name, deviceType, protocol, publicKey, challenge }` |
-| `pair-request`        | initiator        | `{ code }` (code = 6 digits) |
-| `pair-response`       | responder        | `{ accepted: bool, requestId }` (request envelope ID) |
+| `pair-request`        | initiator        | `{ requestId }` (matches its envelope ID) |
+| `pair-commit`         | responder        | `{ requestId, commitment }` (32 bytes, base64) |
+| `pair-nonce`          | both             | `{ requestId, nonce }` (32 bytes, base64) |
+| `pair-response`       | both             | `{ requestId, accepted }` (boolean) |
+| `pair-finalize`       | both             | `{ requestId }` (initiator commit, responder acknowledgment) |
+| `pair-cancel`         | both             | `{ requestId }` |
 | `ping`                | both             | `{}` |
 | `pong`                | both             | `{}` |
 | `clipboard`           | both             | `{ content, contentType: "text" }` |
@@ -179,10 +183,11 @@ count against the offered `size`.
 3. Compute `sharedKey = SHA-256(ECDH(localPrivate, peerPublic))` and
    `context = SHA-256(SHA-256(clientIdentity) || SHA-256(serverIdentity))`.
    The identity inputs are the original frame payload bytes.
-4. Derive three 256-bit keys using SP 800-108 counter mode with HMAC-SHA256,
+4. Derive four 256-bit keys using SP 800-108 counter mode with HMAC-SHA256,
    `sharedKey` as the key and `context` as the context. The exact ASCII labels are
-   `Conduit/2 client-to-server`, `Conduit/2 server-to-client`, and `Conduit/2 file-stream`.
-5. Each side sends the ASCII plaintext `Conduit/2 key confirmation` under its
+   `Conduit/3 client-to-server`, `Conduit/3 server-to-client`, `Conduit/3 file-stream`,
+   and `Conduit/3 pairing`.
+5. Each side sends the ASCII plaintext `Conduit/3 key confirmation` under its
    outbound key. Each side verifies the incoming frame under its inbound key
    before permitting packet exchange. Each AES-256-GCM frame uses a random
    12-byte nonce and a 16-byte tag.
@@ -191,21 +196,60 @@ A live TCP socket is connected. A session can exchange encrypted packets after k
 confirmation. A session is authenticated when the confirmed public key also matches
 the locally stored pairing. Feature traffic and remote unpairing require authentication.
 
-## 6. Pairing handshake (first meeting)
+## 6. First-time pairing with numeric comparison
+
+The exchange follows the commitment and nonce ordering in
+[Bluetooth LE Secure Connections Numeric Comparison, §2.3.5.6.2](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host/security-manager-specification.html).
+Conduit uses HMAC-SHA256 with its transcript-bound pairing key and the transaction
+ID as inputs. The pairing initiator can be either end of the TCP session.
 
 ```
 A ◀── identity and key confirmation ──▶ B
-A ──pair-request(code)──▶ B   A shows the 6-digit code
-                              B shows the same code; user taps "Pair"
-A ◀──pair-response(accepted)── B
-        each persists the verified handshake key for the peer
+A ── pair-request(id) ────────────────▶ B
+A ◀── pair-commit(id, commitment) ───── B
+A ── pair-nonce(id, Na) ───────────────▶ B
+A ◀── pair-nonce(id, Nb) ─────────────── B
+       Both display their independently derived code.
+A ── pair-response(id, approved) ─────▶ B
+A ◀── pair-response(id, approved) ────── B
+A ── pair-finalize(id) ────────────────▶ B   B saves the current handshake key.
+A ◀── pair-finalize(id) ──────────────── B   A saves the current handshake key.
 ```
 
-A pairing response must refer to a pending request on the same connection.
+1. A starts with a fresh 32-character lowercase hexadecimal envelope ID and
+   copies it into `requestId`. Both sides generate an independent, random
+   32-byte nonce, `Na` and `Nb`. Subsequent packets echo that request ID.
+2. B sends `HMAC-SHA256(pairingKey, ASCII("Conduit responder commitment") ||
+   ASCII(requestId) || Nb)` before receiving `Na`. A reveals `Na` after receiving
+   the commitment. B then reveals `Nb`. A checks the commitment before showing a code.
+3. Both compute `HMAC-SHA256(pairingKey, ASCII("Conduit numeric comparison") ||
+   ASCII(requestId) || Na || Nb)`. Interpret its first eight bytes as an unsigned
+   big-endian integer, take it modulo 1,000,000, and display it as six ASCII
+   digits with leading zeros. The code stays local. Compare the two displays
+   through a trusted channel and explicitly approve on both devices only if they match.
+4. A sends approval after its user confirms. B sends approval only after its
+   user confirms and it receives A's approval. A then sends `pair-finalize`.
+   B saves the proven peer key on receipt and acknowledges with `pair-finalize`.
+   A saves the proven peer key on receipt of that acknowledgment.
+   Each step requires the current request, its expected phase, a live connection,
+   and a valid deadline. A rejection or cancellation aborts the transaction.
+
+Each endpoint's 60-second monotonic deadline starts when it starts or accepts the
+request. Expiration, rejection, cancellation or connection closure invalidate the
+transaction and its prompt. Out-of-order, duplicate and mismatched messages have no
+effect. A failed attempt requires a fresh handshake. Each node allows one active
+attempt, at least three seconds between starts and at most three starts per rolling
+minute. The six-digit comparison gives roughly a one-in-a-million chance of an
+undetected active interception per attempt when the codes are correctly compared.
+If the connection fails while the final acknowledgment is in flight, only B may
+have saved a pairing. The pinned entry can be forgotten before retrying.
+
 An existing pairing retains its pinned key until it is forgotten. A reconnect
 with that key performs fresh key confirmation and needs no pairing prompt.
 
 ## 7. Versioning
 
-`protocol` must be the integer 2. Version 2 rejects earlier handshakes and
-retains existing valid P-256 pairings when both peers upgrade.
+`protocol` must be the integer 3. Upgrade both Windows and Android peers together.
+Version 3 rejects older handshakes, including the version 2 pairing exchange.
+Existing valid P-256 pairings use the same stored keys and reconnect after both
+peers upgrade. Version 3 cannot determine whether an older pairing was intercepted.

@@ -23,7 +23,6 @@ import java.net.SocketTimeoutException
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * A single encrypted TCP session with one peer: identity handshake → AES session → packet pump.
@@ -50,7 +49,9 @@ class PeerConnection(
     @Volatile private var sendCipher: SessionCipher? = null
     private var receiveCipher: SessionCipher? = null
     private var streamKey: ByteArray? = null
-    private val pendingPairRequest = AtomicReference<String?>()
+    internal lateinit var pairingKey: ByteArray
+        private set
+    internal var pairingStarted = false // guarded by the node's pairing lock
     private val handshakeFinished = CompletableDeferred<Unit>()
     var peer: DeviceInfo? = null
         private set
@@ -150,9 +151,10 @@ class PeerConnection(
         val remoteHash = hash.digest(frame)
         val transcriptHash = hash.digest(if (isClient) localHash + remoteHash else remoteHash + localHash)
         val (send, receive) = try {
-            val client = SessionCipher(CryptoService.deriveSessionKey(sharedKey, "Conduit/2 client-to-server", transcriptHash))
-            val server = SessionCipher(CryptoService.deriveSessionKey(sharedKey, "Conduit/2 server-to-client", transcriptHash))
-            streamKey = CryptoService.deriveSessionKey(sharedKey, "Conduit/2 file-stream", transcriptHash)
+            val client = SessionCipher(CryptoService.deriveSessionKey(sharedKey, "Conduit/3 client-to-server", transcriptHash))
+            val server = SessionCipher(CryptoService.deriveSessionKey(sharedKey, "Conduit/3 server-to-client", transcriptHash))
+            streamKey = CryptoService.deriveSessionKey(sharedKey, "Conduit/3 file-stream", transcriptHash)
+            pairingKey = CryptoService.deriveSessionKey(sharedKey, "Conduit/3 pairing", transcriptHash)
             if (isClient) client to server else server to client
         } finally {
             sharedKey.fill(0)
@@ -187,13 +189,6 @@ class PeerConnection(
         if (store.getPaired(peerId)?.let { it.publicKey != peerKey } == true) {
             throw HandshakeException("Public key does not match the stored pairing")
         }
-    }
-
-    internal fun expectPairResponse(requestId: String) = pendingPairRequest.set(requestId)
-
-    internal fun consumePairResponse(requestId: String?): Boolean {
-        val pending = pendingPairRequest.get()
-        return pending != null && pending == requestId && pendingPairRequest.compareAndSet(pending, null)
     }
 
     private fun readLoop() {
@@ -265,6 +260,6 @@ class PeerConnection(
 
     private companion object {
         val random = SecureRandom()
-        val keyConfirmation = "Conduit/2 key confirmation".toByteArray(Charsets.US_ASCII)
+        val keyConfirmation = "Conduit/3 key confirmation".toByteArray(Charsets.US_ASCII)
     }
 }

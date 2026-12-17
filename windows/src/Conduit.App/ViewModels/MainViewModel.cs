@@ -204,8 +204,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _toastTimer.Start();
     }
 
-    // ---- Incoming pairing prompt (in-app, replaces the old MessageBox) ----
-    private Action<bool>? _pairingRespond;
+    // ---- Pairing prompt ----
+    private PairingRequestEventArgs? _pairingPrompt;
+    public PairingRequestEventArgs? ActivePairingPrompt
+    {
+        get => _pairingPrompt;
+        private set => Set(ref _pairingPrompt, value);
+    }
 
     private bool _hasPendingPairing;
     public bool HasPendingPairing { get => _hasPendingPairing; private set => Set(ref _hasPendingPairing, value); }
@@ -216,19 +221,31 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _pairingCode = "";
     public string PairingCode { get => _pairingCode; private set => Set(ref _pairingCode, value); }
 
-    /// <summary>Show the confirm prompt for an incoming pair request; the user's answer flows back via respond().</summary>
-    public void ShowPairingPrompt(string deviceName, string code, Action<bool> respond)
+    private void ShowPairingPrompt(PairingRequestEventArgs prompt)
     {
-        // If another request was already pending, reject it before replacing it.
-        _pairingRespond?.Invoke(false);
-        _pairingRespond = respond;
-        PairingDeviceName = deviceName;
-        PairingCode = code;
+        if (prompt.Closed.IsCancellationRequested) return;
+        PairingDeviceName = prompt.Peer.Name;
+        PairingCode = prompt.Code;
+        ActivePairingPrompt = prompt;
         HasPendingPairing = true;
+        var dispatcher = Application.Current.Dispatcher;
+        prompt.Closed.Register(() => dispatcher.BeginInvoke(new Action(() => ClearPairingPrompt(prompt))));
     }
 
-    public void AcceptPairing() { var r = _pairingRespond; _pairingRespond = null; HasPendingPairing = false; r?.Invoke(true); }
-    public void RejectPairing() { var r = _pairingRespond; _pairingRespond = null; HasPendingPairing = false; r?.Invoke(false); }
+    private void ClearPairingPrompt(PairingRequestEventArgs prompt)
+    {
+        if (!ReferenceEquals(ActivePairingPrompt, prompt)) return;
+        ActivePairingPrompt = null;
+        PairingCode = "";
+        HasPendingPairing = false;
+    }
+
+    public void RespondToPairing(PairingRequestEventArgs prompt, bool accepted)
+    {
+        if (!ReferenceEquals(ActivePairingPrompt, prompt)) return;
+        ClearPairingPrompt(prompt);
+        if (!prompt.Closed.IsCancellationRequested) prompt.Respond(accepted);
+    }
 
     public MainViewModel(ConduitNode node, FeatureCoordinator coordinator, NotificationService notifications)
     {
@@ -246,7 +263,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _coordinator.SearchResults += (_, r) => Dispatch(() => OnSearchResults(r));
         _coordinator.DirListing += (_, d) => Dispatch(() => OnDirListing(d));
         _node.PairingRequested += (_, args) =>
-            Dispatch(() => ShowPairingPrompt(args.Peer.Name, args.Code, args.Respond));
+            Dispatch(() => ShowPairingPrompt(args));
         notifications.NotificationsChanged += (_, _) => Dispatch(() => RefreshNotifications(notifications));
 
         RefreshDevices();

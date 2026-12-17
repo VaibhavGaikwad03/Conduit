@@ -7,7 +7,11 @@ import java.util.UUID
 object PacketType {
     const val IDENTITY = "identity"
     const val PAIR_REQUEST = "pair-request"
+    const val PAIR_COMMIT = "pair-commit"
+    const val PAIR_NONCE = "pair-nonce"
     const val PAIR_RESPONSE = "pair-response"
+    const val PAIR_FINALIZE = "pair-finalize"
+    const val PAIR_CANCEL = "pair-cancel"
     const val PING = "ping"
     const val PONG = "pong"
     const val CLIPBOARD = "clipboard"

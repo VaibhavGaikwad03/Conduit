@@ -1,5 +1,6 @@
 package io.conduit.network
 
+import android.os.SystemClock
 import io.conduit.logging.ConduitLog
 import io.conduit.model.DeviceInfo
 import io.conduit.model.DeviceType
@@ -9,6 +10,7 @@ import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import io.conduit.storage.AppStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,12 +18,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+
+class PairingPrompt(val deviceName: String, val code: String, val closed: Deferred<Unit>,
+    val respond: (Boolean) -> Unit)
 
 /**
  * The engine tying discovery, connections, pairing and the encrypted session together.
@@ -47,7 +51,12 @@ class ConduitNode(private val store: AppStore) {
     private val peers = ConcurrentHashMap<String, PeerConnection>()
     private val known = ConcurrentHashMap<String, DeviceInfo>()
     private val pairingLock = Any()
-    private val random = SecureRandom()
+    private val pairingStarts = ArrayDeque<Long>()
+    private var pairing: PairingAttempt? = null
+
+    private class PairingAttempt(val connection: PeerConnection, val transaction: PairingTransaction) {
+        val closed = CompletableDeferred<Unit>()
+    }
 
     // Devices the user manually disconnected: don't auto-reconnect until they reconnect.
     private val suppressReconnect = ConcurrentHashMap.newKeySet<String>()
@@ -65,7 +74,7 @@ class ConduitNode(private val store: AppStore) {
     var onPacket: ((DeviceInfo, Packet) -> Unit)? = null
     /** Present the user's confirmation prompt and respond with their decision. */
     // The UI shows a confirm/reject dialog, then calls the provided respond() with the decision.
-    var onPairingRequest: ((peer: DeviceInfo, code: String, respond: (Boolean) -> Unit) -> Unit)? = null
+    var onPairingRequest: ((PairingPrompt) -> Unit)? = null
 
     val knownDevices: List<DeviceInfo> get() = known.values.toList()
 
@@ -195,6 +204,7 @@ class ConduitNode(private val store: AppStore) {
         }
         conn.onPacket = { packet -> conn.peer?.let { onIncoming(conn, it, packet) } }
         conn.onDisconnected = {
+            invalidatePairing(conn)
             conn.peer?.let { p ->
                 // Only the currently-registered connection owns the peer entry. A superseded
                 // duplicate closing must not evict the live session or fire "disconnected".
@@ -209,9 +219,10 @@ class ConduitNode(private val store: AppStore) {
     private fun onIncoming(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
         if (!isCurrentSession(conn, peer)) return
         when (packet.type) {
-            PacketType.PAIR_REQUEST -> handlePairRequest(conn, peer, packet)
-            PacketType.PAIR_RESPONSE -> handlePairResponse(conn, peer, packet)
+            PacketType.PAIR_REQUEST, PacketType.PAIR_COMMIT, PacketType.PAIR_NONCE,
+            PacketType.PAIR_RESPONSE, PacketType.PAIR_FINALIZE, PacketType.PAIR_CANCEL -> handlePairingPacket(conn, peer, packet)
             PacketType.DISCONNECT -> {
+                invalidatePairing(conn)
                 log.i("${peer.name} disconnected")
                 suppressReconnect.add(peer.deviceId)
                 if (!peers.remove(peer.deviceId, conn)) return
@@ -247,66 +258,134 @@ class ConduitNode(private val store: AppStore) {
 
     // ---- Pairing --------------------------------------------------------------
 
-    private fun handlePairRequest(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
-        val code = packet.body.opt("code") as? String
-        if (code?.length != 6 || code.any { it !in '0'..'9' }) {
-            log.w("Rejected pairing request with an invalid code")
-            return
-        }
-        log.i("Pair request from ${peer.name}")
+    private fun handlePairingPacket(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
+        val paired = synchronized(pairingLock) {
+            if (!isCurrentSession(conn, peer)) return
+            val current = pairing
+            if (packet.type == PacketType.PAIR_REQUEST) {
+                if (!PairingTransaction.isRequestId(packet.id) || packet.body.opt("requestId") != packet.id) return
+                if (current?.connection === conn && current.transaction.id == packet.id) return
 
-        // Ask the user (via the UI) to confirm the code before accepting. respond() runs when
-        // they answer; only then do we trust the peer and reply. No UI wired → reject (the code
-        // must be confirmed by a human — never silently auto-accept).
-        val answered = AtomicBoolean()
-        val respond: (Boolean) -> Unit = { approved ->
-            scope.launch {
-                if (!answered.compareAndSet(false, true) || !isCurrentSession(conn, peer)) return@launch
-                val accepted = approved && trustPeer(conn, peer)
-                val response = Packet.create(PacketType.PAIR_RESPONSE) {
-                    put("accepted", accepted)
+                val attempt = beginPairing(conn, packet.id, initiator = false)
+                val reply = attempt?.transaction?.commit() ?: Packet.create(PacketType.PAIR_CANCEL) {
                     put("requestId", packet.id)
                 }
-                if (accepted) {
-                    conn.send(response)
-                    onDevicesChanged?.invoke()
+                if (attempt == null && current?.connection !== conn && !conn.isAuthenticated) {
+                    conn.closeWith(reply)
                 } else {
-                    // Reject: send the refusal, then drop the session so it doesn't linger as "connected".
-                    conn.closeWith(response)
+                    conn.send(reply)
                 }
-                log.i("Pair request from ${peer.name} ${if (accepted) "accepted" else "rejected"}")
+                false
+            } else if (current?.connection === conn) {
+                applyPairingUpdate(current, peer, current.transaction.receive(packet, SystemClock.elapsedRealtime()))
+            } else {
+                log.d("Ignored pairing message without a current transaction")
+                false
+            }
+        }
+        if (paired) notifyPaired(peer)
+    }
+
+    // All pairing transitions and trust writes are serialized under pairingLock.
+    private fun beginPairing(conn: PeerConnection, id: String, initiator: Boolean): PairingAttempt? {
+        val now = SystemClock.elapsedRealtime()
+        while (pairingStarts.firstOrNull()?.let { now - it >= PairingTransaction.LIFETIME_MS } == true) {
+            pairingStarts.removeFirst()
+        }
+
+        if (pairing != null || conn.pairingStarted || conn.isAuthenticated || pairingStarts.size >= 3 ||
+            pairingStarts.lastOrNull()?.let { now - it < 3_000 } == true) {
+            log.d("Pairing attempt rejected by session or rate limit")
+            return null
+        }
+
+        conn.pairingStarted = true
+        pairingStarts.addLast(now)
+        val attempt = PairingAttempt(conn, PairingTransaction(id, initiator, conn.pairingKey, now))
+        pairing = attempt
+        scope.launch {
+            withTimeoutOrNull(PairingTransaction.LIFETIME_MS) { attempt.closed.await() }
+            synchronized(pairingLock) {
+                if (pairing === attempt) {
+                    applyPairingUpdate(attempt, checkNotNull(conn.peer), attempt.transaction.cancel())
+                }
+            }
+        }
+        return attempt
+    }
+
+    private fun applyPairingUpdate(attempt: PairingAttempt, peer: DeviceInfo, update: PairingUpdate): Boolean {
+        val conn = attempt.connection
+        when (update.outcome) {
+            PairingOutcome.IGNORED -> log.d("Ignored out-of-sequence or mismatched pairing message")
+            PairingOutcome.CANCELLED -> {
+                endPairing(attempt)
+                if (update.reply != null) conn.closeWith(update.reply) else conn.close()
+            }
+            PairingOutcome.CONFIRMED -> {
+                if (attempt.transaction.hasExpired(SystemClock.elapsedRealtime()) || !trustPeer(conn, peer)) {
+                    endPairing(attempt)
+                    conn.closeWith(checkNotNull(attempt.transaction.cancel().reply))
+                    return false
+                }
+                update.reply?.let(conn::send)
+                endPairing(attempt)
+                return true
+            }
+            PairingOutcome.PENDING -> {
+                update.reply?.let(conn::send)
+                update.code?.let { code ->
+                    scope.launch { if (!attempt.closed.isCompleted) showPairingPrompt(attempt, peer, code) }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun showPairingPrompt(attempt: PairingAttempt, peer: DeviceInfo, code: String) {
+        val respond: (Boolean) -> Unit = { accepted ->
+            scope.launch {
+                val paired = synchronized(pairingLock) {
+                    if (pairing !== attempt || !isCurrentSession(attempt.connection, peer)) return@launch
+                    applyPairingUpdate(attempt, peer, attempt.transaction.respond(accepted, SystemClock.elapsedRealtime()))
+                }
+                if (paired) notifyPaired(peer)
             }
         }
         val handler = onPairingRequest
-        if (handler != null) handler(peer, code, respond) else respond(false)
+        if (handler != null) handler(PairingPrompt(peer.name, code, attempt.closed, respond)) else respond(false)
     }
 
-    private fun handlePairResponse(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
-        if (!conn.consumePairResponse(packet.body.opt("requestId") as? String)) {
-            log.w("Ignored unsolicited pairing response")
-            return
+    private fun endPairing(attempt: PairingAttempt) {
+        pairing = null
+        attempt.closed.complete(Unit)
+    }
+
+    private fun invalidatePairing(conn: PeerConnection) {
+        synchronized(pairingLock) {
+            pairing?.takeIf { it.connection === conn }?.let(::endPairing)
         }
-        val accepted = packet.getBool("accepted")
-        log.i("Pair response from ${peer.name}: accepted=$accepted")
-        if (accepted && trustPeer(conn, peer)) onDevicesChanged?.invoke()
     }
 
     private fun isCurrentSession(conn: PeerConnection, peer: DeviceInfo) =
         conn.isEncrypted && peers[peer.deviceId] === conn
 
     private fun trustPeer(conn: PeerConnection, peer: DeviceInfo): Boolean {
-        synchronized(pairingLock) {
-            if (!isCurrentSession(conn, peer)) return false
-            val key = conn.peerPublicKey ?: return false
-            if (!store.tryAddPaired(PairedDevice(peer.deviceId, peer.name, peer.type, key))) {
-                log.w("Rejected pairing because the stored identity key differs")
-                return false
-            }
-            peer.isPaired = true
+        if (!isCurrentSession(conn, peer)) return false
+        val key = conn.peerPublicKey ?: return false
+        if (!store.tryAddPaired(PairedDevice(peer.deviceId, peer.name, peer.type, key))) {
+            log.w("Rejected pairing because the stored identity key differs")
+            return false
         }
-        pruneStaleDuplicates(peer)
+        peer.isPaired = true
         return true
     }
+
+    private fun notifyPaired(peer: DeviceInfo) {
+        pruneStaleDuplicates(peer)
+        onDevicesChanged?.invoke()
+    }
+
 
     /**
      * Trim stale discovery entries while retaining every stored pairing.
@@ -329,17 +408,20 @@ class ConduitNode(private val store: AppStore) {
         onDevicesChanged?.invoke()
     }
 
-    /** Begin pairing with a discovered device; returns the 6-digit code to show the user. */
-    suspend fun startPairing(device: DeviceInfo): String {
+    /** Begin numeric comparison with a discovered device. */
+    suspend fun startPairing(device: DeviceInfo) {
         if (!peers.containsKey(device.deviceId)) connectWhenReady(device).await()
         val conn = peers[device.deviceId] ?: throw IllegalStateException("Not connected to device")
-        val code = random.nextInt(1_000_000).toString().padStart(6, '0')
-        val request = Packet.create(PacketType.PAIR_REQUEST) { put("code", code) }
-        conn.expectPairResponse(request.id)
-        conn.send(request)
-        log.i("Started pairing with ${device.name}")
-        return code
+        synchronized(pairingLock) {
+            val request = Packet.create(PacketType.PAIR_REQUEST)
+            request.body.put("requestId", request.id)
+            check(isCurrentSession(conn, device) && beginPairing(conn, request.id, initiator = true) != null) {
+                "Pairing is unavailable right now. If an attempt is active, finish it before retrying."
+            }
+            conn.send(request)
+        }
     }
+
 
     // ---- Sending --------------------------------------------------------------
 
@@ -359,7 +441,9 @@ class ConduitNode(private val store: AppStore) {
         suppressReconnect.add(deviceId)
         // Drop the peer from the connected set immediately so the UI flips to "offline"
         // right away, then send the farewell + close the socket in the background.
-        val conn = peers.remove(deviceId)
+        val conn = synchronized(pairingLock) {
+            peers.remove(deviceId)?.also(::invalidatePairing)
+        }
         if (conn != null) {
             log.i("Disconnecting from $deviceId (manual)")
             known[deviceId]?.let { onPeerDisconnected?.invoke(it) }
@@ -376,7 +460,7 @@ class ConduitNode(private val store: AppStore) {
      */
     fun forget(deviceId: String) {
         val (conn, authenticated) = synchronized(pairingLock) {
-            val session = peers.remove(deviceId)
+            val session = peers.remove(deviceId)?.also(::invalidatePairing)
             val wasAuthenticated = session?.isAuthenticated == true
             store.removePaired(deviceId)
             session to wasAuthenticated
@@ -416,7 +500,10 @@ class ConduitNode(private val store: AppStore) {
 
     fun stop() {
         scope.cancel()
-        peers.values.forEach { it.close() }
+        synchronized(pairingLock) {
+            pairing?.let(::endPairing)
+            peers.values.forEach { it.close() }
+        }
         discovery.stop()
         runCatching { serverSocket?.close() }
         log.i("Conduit node stopped")

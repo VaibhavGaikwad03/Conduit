@@ -8,7 +8,11 @@ public static class PacketType
 {
     public const string Identity = "identity";
     public const string PairRequest = "pair-request";
+    public const string PairCommit = "pair-commit";
+    public const string PairNonce = "pair-nonce";
     public const string PairResponse = "pair-response";
+    public const string PairFinalize = "pair-finalize";
+    public const string PairCancel = "pair-cancel";
     public const string Ping = "ping";
     public const string Pong = "pong";
     public const string Clipboard = "clipboard";

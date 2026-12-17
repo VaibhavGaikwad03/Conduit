@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using Conduit.Core.Logging;
 using Conduit.Core.Models;
 using Conduit.Core.Protocol;
@@ -17,10 +16,12 @@ public sealed class PacketEventArgs(DeviceInfo peer, Packet packet) : EventArgs
     public Packet Packet { get; } = packet;
 }
 
-public sealed class PairingRequestEventArgs(DeviceInfo peer, string code, Action<bool> respond) : EventArgs
+public sealed class PairingRequestEventArgs(DeviceInfo peer, string code, Action<bool> respond,
+    CancellationToken closed) : EventArgs
 {
     public DeviceInfo Peer { get; } = peer;
     public string Code { get; } = code;
+    public CancellationToken Closed { get; } = closed;
     /// <summary>
     /// Called by the UI with the user's decision. The decision is delivered asynchronously (the
     /// UI can show a non-blocking prompt), and only the first call is honoured.
@@ -42,6 +43,13 @@ public sealed class ConduitNode : IAsyncDisposable
     private readonly ConcurrentDictionary<string, PeerConnection> _peers = new();
     private readonly ConcurrentDictionary<string, DeviceInfo> _known = new();
     private readonly object _pairingLock = new();
+    private readonly Queue<long> _pairingStarts = new();
+    private PairingAttempt? _pairing;
+
+    private sealed record PairingAttempt(PeerConnection Connection, PairingTransaction Transaction)
+    {
+        public CancellationTokenSource Closed { get; } = new();
+    }
 
     // Devices the user manually disconnected: don't auto-reconnect until they reconnect.
     private readonly ConcurrentDictionary<string, byte> _suppressReconnect = new();
@@ -238,6 +246,7 @@ public sealed class ConduitNode : IAsyncDisposable
         conn.PacketReceived += (_, packet) => OnPacket(conn, packet);
         conn.Disconnected += (_, _) =>
         {
+            InvalidatePairing(conn);
             if (conn.Peer is not { } p) return;
 
             // Only the currently-registered connection owns the peer entry. A superseded
@@ -259,12 +268,15 @@ public sealed class ConduitNode : IAsyncDisposable
         switch (packet.Type)
         {
             case PacketType.PairRequest:
-                HandlePairRequest(conn, peer, packet);
-                return;
+            case PacketType.PairCommit:
+            case PacketType.PairNonce:
             case PacketType.PairResponse:
-                HandlePairResponse(conn, peer, packet);
+            case PacketType.PairFinalize:
+            case PacketType.PairCancel:
+                HandlePairingPacket(conn, peer, packet);
                 return;
             case PacketType.Disconnect:
+                InvalidatePairing(conn);
                 _log.Information("{Peer} disconnected", peer);
                 _suppressReconnect[peer.DeviceId] = 1;
                 _ = conn.DisposeAsync();
@@ -298,69 +310,158 @@ public sealed class ConduitNode : IAsyncDisposable
 
     // ---- Pairing --------------------------------------------------------------
 
-    private void HandlePairRequest(PeerConnection conn, DeviceInfo peer, Packet packet)
+    private void HandlePairingPacket(PeerConnection conn, DeviceInfo peer, Packet packet)
     {
-        string? code = packet.GetString("code");
-        if (code is null || code.Length != 6 || !code.All(char.IsAsciiDigit))
+        bool paired = false;
+        lock (_pairingLock)
         {
-            _log.Warning("Rejected pairing request with an invalid code");
-            return;
-        }
-        _log.Information("Pair request from {Peer}", peer);
-
-        // The decision comes back through respond(), so the UI can confirm the code with a
-        // non-blocking prompt instead of a modal that stalls this connection's read loop.
-        int answered = 0;
-        void Respond(bool accepted)
-        {
-            if (Interlocked.Exchange(ref answered, 1) != 0) return; // honour only the first answer
             if (!IsCurrentSession(conn, peer)) return;
-
-            accepted = accepted && TrustPeer(conn, peer);
-
-            var response = Packet.Create(PacketType.PairResponse, b =>
+            if (packet.Type == PacketType.PairRequest)
             {
-                b["accepted"] = accepted;
-                b["requestId"] = packet.Id;
-            });
-            if (accepted)
+                if (!PairingTransaction.IsRequestId(packet.Id) ||
+                    PairingTransaction.StringField(packet, "requestId") != packet.Id) return;
+                bool isCurrentAttempt = _pairing is { } current && ReferenceEquals(current.Connection, conn);
+                if (isCurrentAttempt && _pairing!.Transaction.Id == packet.Id) return;
+
+                var attempt = BeginPairing(conn, packet.Id, initiator: false);
+                _ = SendPairingAsync(conn, attempt is not null ? attempt.Transaction.Commit() :
+                    Packet.Create(PacketType.PairCancel, b => b["requestId"] = packet.Id),
+                    closeAfter: attempt is null && !isCurrentAttempt && !conn.IsAuthenticated);
+            }
+            else if (_pairing is { } attempt && ReferenceEquals(attempt.Connection, conn))
             {
-                _ = conn.SendAsync(response);
-                DevicesChanged?.Invoke(this, EventArgs.Empty);
+                paired = ApplyPairingUpdate(attempt, peer, attempt.Transaction.Receive(packet, Environment.TickCount64));
             }
             else
             {
-                // Reject: send the refusal, then drop the session so it doesn't linger as "connected".
-                _ = Task.Run(async () =>
-                {
-                    try { await conn.SendAsync(response).ConfigureAwait(false); } catch { /* best effort */ }
-                    await conn.DisposeAsync().ConfigureAwait(false);
-                });
+                _log.Debug("Ignored pairing message without a current transaction");
             }
-            _log.Information("Pair request from {Peer} {Result}", peer, accepted ? "accepted" : "rejected");
+        }
+        if (paired) NotifyPaired(peer);
+    }
+
+    // All pairing transitions and trust writes are serialized under _pairingLock.
+    private PairingAttempt? BeginPairing(PeerConnection conn, string id, bool initiator)
+    {
+        long now = Environment.TickCount64;
+        while (_pairingStarts.TryPeek(out long start) && now - start >= PairingTransaction.LifetimeMs)
+            _pairingStarts.Dequeue();
+
+        if (_pairing is not null || conn.PairingStarted || conn.IsAuthenticated ||
+            _pairingStarts.Count >= 3 || (_pairingStarts.Count > 0 && now - _pairingStarts.Last() < 3_000))
+        {
+            _log.Debug("Pairing attempt rejected by session or rate limit");
+            return null;
         }
 
-        // Auto-accept a peer we already trust (if enabled); otherwise ask the UI. With no UI
-        // wired we reject — the 6-digit code must be confirmed by a human, never silently.
-        if (_store.Config.AutoAcceptFromPaired && conn.IsAuthenticated)
-            Respond(true);
-        else if (PairingRequested is { } handler)
-            handler(this, new PairingRequestEventArgs(peer, code, Respond));
+        conn.PairingStarted = true;
+        _pairingStarts.Enqueue(now);
+        var attempt = new PairingAttempt(conn, new PairingTransaction(id, initiator, conn.PairingKey, now));
+        _pairing = attempt;
+        _ = ExpirePairingAsync(attempt);
+        return attempt;
+    }
+
+    private async Task ExpirePairingAsync(PairingAttempt attempt)
+    {
+        try
+        {
+            await Task.Delay(PairingTransaction.LifetimeMs, attempt.Closed.Token).ConfigureAwait(false);
+            lock (_pairingLock)
+            {
+                if (ReferenceEquals(_pairing, attempt))
+                    ApplyPairingUpdate(attempt, attempt.Connection.Peer!, attempt.Transaction.Cancel());
+            }
+        }
+        catch (OperationCanceledException) when (attempt.Closed.IsCancellationRequested) { }
+    }
+
+    private bool ApplyPairingUpdate(PairingAttempt attempt, DeviceInfo peer, PairingUpdate update)
+    {
+        var conn = attempt.Connection;
+        switch (update.Outcome)
+        {
+            case PairingOutcome.Ignored:
+                _log.Debug("Ignored out-of-sequence or mismatched pairing message");
+                return false;
+            case PairingOutcome.Cancelled:
+                EndPairing(attempt);
+                if (update.Reply is { } cancellation) _ = SendPairingAsync(conn, cancellation, closeAfter: true);
+                else _ = conn.DisposeAsync();
+                return false;
+            case PairingOutcome.Confirmed:
+                if (attempt.Transaction.HasExpired(Environment.TickCount64) || !TrustPeer(conn, peer))
+                {
+                    EndPairing(attempt);
+                    _ = SendPairingAsync(conn, attempt.Transaction.Cancel().Reply!, closeAfter: true);
+                    return false;
+                }
+                if (update.Reply is { } approval) _ = SendPairingAsync(conn, approval);
+                EndPairing(attempt);
+                return true;
+            default:
+                Task<bool> sent = update.Reply is { } reply ? SendPairingAsync(conn, reply) : Task.FromResult(true);
+                if (update.Code is { } code)
+                    _ = Task.Run(async () =>
+                    {
+                        if (await sent.ConfigureAwait(false) && !attempt.Closed.IsCancellationRequested)
+                            ShowPairingPrompt(attempt, peer, code);
+                    });
+                return false;
+        }
+    }
+
+    private void ShowPairingPrompt(PairingAttempt attempt, DeviceInfo peer, string code)
+    {
+        void Respond(bool accepted)
+        {
+            bool paired;
+            lock (_pairingLock)
+            {
+                if (!ReferenceEquals(_pairing, attempt) || !IsCurrentSession(attempt.Connection, peer)) return;
+                paired = ApplyPairingUpdate(attempt, peer, attempt.Transaction.Respond(accepted, Environment.TickCount64));
+            }
+            if (paired) NotifyPaired(peer);
+        }
+
+        if (PairingRequested is { } handler)
+            handler(this, new PairingRequestEventArgs(peer, code, Respond, attempt.Closed.Token));
         else
             Respond(false);
     }
 
-    private void HandlePairResponse(PeerConnection conn, DeviceInfo peer, Packet packet)
+    private async Task<bool> SendPairingAsync(PeerConnection conn, Packet packet, bool closeAfter = false)
     {
-        if (!conn.ConsumePairResponse(packet.GetString("requestId")))
+        try
         {
-            _log.Warning("Ignored unsolicited pairing response");
-            return;
+            await conn.SendAsync(packet).ConfigureAwait(false);
+            return true;
         }
-        bool accepted = packet.GetBool("accepted");
-        _log.Information("Pair response from {Peer}: accepted={Accepted}", peer, accepted);
-        if (accepted && TrustPeer(conn, peer))
-            DevicesChanged?.Invoke(this, EventArgs.Empty);
+        catch (Exception ex)
+        {
+            _log.Debug("Pairing send failed ({ErrorType})", ex.GetType().Name);
+            await conn.DisposeAsync().ConfigureAwait(false);
+            return false;
+        }
+        finally
+        {
+            if (closeAfter) await conn.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private void EndPairing(PairingAttempt attempt)
+    {
+        _pairing = null;
+        attempt.Closed.Cancel();
+    }
+
+    private void InvalidatePairing(PeerConnection conn)
+    {
+        lock (_pairingLock)
+        {
+            if (_pairing is { } attempt && ReferenceEquals(attempt.Connection, conn))
+                EndPairing(attempt);
+        }
     }
 
     private bool IsCurrentSession(PeerConnection conn, DeviceInfo peer) =>
@@ -368,23 +469,26 @@ public sealed class ConduitNode : IAsyncDisposable
 
     private bool TrustPeer(PeerConnection conn, DeviceInfo peer)
     {
-        lock (_pairingLock)
+        if (!IsCurrentSession(conn, peer) || conn.PeerPublicKey is not { } publicKey)
+            return false;
+        if (!_store.TryAddPaired(new PairedDevice
         {
-            if (!IsCurrentSession(conn, peer) || conn.PeerPublicKey is not { } publicKey)
-                return false;
-            if (!_store.TryAddPaired(new PairedDevice
-            {
-                DeviceId = peer.DeviceId, Name = peer.Name, Type = peer.Type, PublicKey = publicKey
-            }))
-            {
-                _log.Warning("Rejected pairing because the stored identity key differs");
-                return false;
-            }
-            peer.IsPaired = true;
+            DeviceId = peer.DeviceId, Name = peer.Name, Type = peer.Type, PublicKey = publicKey
+        }))
+        {
+            _log.Warning("Rejected pairing because the stored identity key differs");
+            return false;
         }
-        PruneStaleDuplicates(peer);
+        peer.IsPaired = true;
         return true;
     }
+
+    private void NotifyPaired(DeviceInfo peer)
+    {
+        PruneStaleDuplicates(peer);
+        DevicesChanged?.Invoke(this, EventArgs.Empty);
+    }
+
 
     /// <summary>
     /// Trim stale discovery entries while retaining every stored pairing.
@@ -410,8 +514,8 @@ public sealed class ConduitNode : IAsyncDisposable
         DevicesChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    /// <summary>Begin pairing with a discovered device. Returns the 6-digit code to show the user.</summary>
-    public async Task<string> StartPairingAsync(DeviceInfo device)
+    /// <summary>Begin numeric comparison with a discovered device.</summary>
+    public async Task StartPairingAsync(DeviceInfo device)
     {
         if (!_peers.TryGetValue(device.DeviceId, out var conn))
         {
@@ -420,13 +524,19 @@ public sealed class ConduitNode : IAsyncDisposable
         }
         if (conn is null) throw new InvalidOperationException("Not connected to device");
 
-        string code = RandomNumberGenerator.GetInt32(1_000_000).ToString("D6");
-        var request = Packet.Create(PacketType.PairRequest, b => b["code"] = code);
-        conn.ExpectPairResponse(request.Id);
-        await conn.SendAsync(request).ConfigureAwait(false);
-        _log.Information("Started pairing with {Device}", device);
-        return code;
+        Task<bool> sent;
+        lock (_pairingLock)
+        {
+            var request = Packet.Create(PacketType.PairRequest);
+            request.Body["requestId"] = request.Id;
+            if (!IsCurrentSession(conn, device) || BeginPairing(conn, request.Id, initiator: true) is null)
+                throw new InvalidOperationException("Pairing is unavailable right now. If an attempt is active, finish it before retrying.");
+            sent = SendPairingAsync(conn, request);
+        }
+        if (!await sent.ConfigureAwait(false))
+            throw new IOException("Could not send pairing request");
     }
+
 
     // ---- Sending --------------------------------------------------------------
 
@@ -451,6 +561,7 @@ public sealed class ConduitNode : IAsyncDisposable
         _suppressReconnect[deviceId] = 1;
         if (_peers.TryGetValue(deviceId, out var conn))
         {
+            InvalidatePairing(conn);
             _log.Information("Disconnecting from {Id} (manual)", deviceId);
             // Tell the peer so it also stops auto-reconnecting, then close.
             try { await conn.SendAsync(Packet.Create(PacketType.Disconnect)).ConfigureAwait(false); }
@@ -528,7 +639,10 @@ public sealed class ConduitNode : IAsyncDisposable
     {
         _cts?.Cancel();
         foreach (var conn in _peers.Values)
+        {
+            InvalidatePairing(conn);
             await conn.DisposeAsync().ConfigureAwait(false);
+        }
         _discovery.Dispose();
         _listener?.Stop();
         _cts?.Dispose();

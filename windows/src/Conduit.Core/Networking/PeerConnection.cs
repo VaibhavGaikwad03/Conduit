@@ -29,7 +29,8 @@ public sealed class PeerConnection : IAsyncDisposable
     private SessionCipher? _receiveCipher;
     private byte[]? _fileStreamKey;
     private int _closed;
-    private string? _pendingPairRequest;
+    internal byte[] PairingKey { get; private set; } = [];
+    internal bool PairingStarted { get; set; } // guarded by the node's pairing lock
 
     public DeviceInfo? Peer { get; private set; }
     internal string? PeerPublicKey { get; private set; }
@@ -42,7 +43,7 @@ public sealed class PeerConnection : IAsyncDisposable
     internal byte[]? FileStreamKey => IsAuthenticated ? _fileStreamKey?.ToArray() : null;
     internal Task HandshakeFinished => _handshakeFinished.Task;
 
-    private static ReadOnlySpan<byte> KeyConfirmation => "Conduit/2 key confirmation"u8;
+    private static ReadOnlySpan<byte> KeyConfirmation => "Conduit/3 key confirmation"u8;
 
     public event EventHandler<Packet>? PacketReceived;
     public event EventHandler<DeviceInfo>? Handshaked;
@@ -158,12 +159,14 @@ public sealed class PeerConnection : IAsyncDisposable
         SessionCipher sendCipher;
         SessionCipher receiveCipher;
         byte[] fileStreamKey;
+        byte[] pairingKey;
         try
         {
-            var clientCipher = new SessionCipher(CryptoService.DeriveSessionKey(sharedKey, "Conduit/2 client-to-server"u8, transcriptHash));
-            var serverCipher = new SessionCipher(CryptoService.DeriveSessionKey(sharedKey, "Conduit/2 server-to-client"u8, transcriptHash));
+            var clientCipher = new SessionCipher(CryptoService.DeriveSessionKey(sharedKey, "Conduit/3 client-to-server"u8, transcriptHash));
+            var serverCipher = new SessionCipher(CryptoService.DeriveSessionKey(sharedKey, "Conduit/3 server-to-client"u8, transcriptHash));
             (sendCipher, receiveCipher) = isClient ? (clientCipher, serverCipher) : (serverCipher, clientCipher);
-            fileStreamKey = CryptoService.DeriveSessionKey(sharedKey, "Conduit/2 file-stream"u8, transcriptHash);
+            fileStreamKey = CryptoService.DeriveSessionKey(sharedKey, "Conduit/3 file-stream"u8, transcriptHash);
+            pairingKey = CryptoService.DeriveSessionKey(sharedKey, "Conduit/3 pairing"u8, transcriptHash);
         }
         finally { CryptographicOperations.ZeroMemory(sharedKey); }
 
@@ -191,6 +194,7 @@ public sealed class PeerConnection : IAsyncDisposable
             State = ConnectionState.Connected
         };
         PeerPublicKey = peerKey;
+        PairingKey = pairingKey;
         _fileStreamKey = fileStreamKey;
         _receiveCipher = receiveCipher;
         _sendCipher = sendCipher;
@@ -200,15 +204,6 @@ public sealed class PeerConnection : IAsyncDisposable
     {
         if (_store.GetPaired(peerId) is { } paired && paired.PublicKey != peerKey)
             throw new InvalidDataException("Public key does not match the stored pairing");
-    }
-
-    internal void ExpectPairResponse(string requestId) => Volatile.Write(ref _pendingPairRequest, requestId);
-
-    internal bool ConsumePairResponse(string? requestId)
-    {
-        var pending = Volatile.Read(ref _pendingPairRequest);
-        return pending is not null && pending == requestId &&
-            ReferenceEquals(Interlocked.CompareExchange(ref _pendingPairRequest, null, pending), pending);
     }
 
     private async Task ReadLoopAsync(CancellationToken ct)

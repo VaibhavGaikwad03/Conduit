@@ -398,12 +398,12 @@ private fun ConduitScreen(
                     node.connect(device)
                     ConduitRuntime.lastEvent.value = "Connecting to ${device.name}…"
                 } else {
-                    val code = node.startPairing(device)
-                    ConduitRuntime.lastEvent.value =
-                        "Pairing with ${device.name} — confirm code $code on your PC"
+                    node.startPairing(device)
+                    ConduitRuntime.lastEvent.value = "Pairing with ${device.name}…"
                 }
             } catch (e: Exception) {
                 ConduitLog.tag("UI").w(e, "Action failed")
+                ConduitRuntime.lastEvent.value = e.message ?: "Device action failed"
             }
         }
     }
@@ -469,14 +469,14 @@ private fun ConduitScreen(
         }
     }
 
-    // Incoming pair request: confirm the 6-digit code matches the other device before trusting it.
+    // Confirm the code on both devices before trusting the peer.
     pendingPairing?.let { prompt ->
         AlertDialog(
-            onDismissRequest = { ConduitRuntime.answerPairing(false) },
+            onDismissRequest = { ConduitRuntime.answerPairing(prompt, false) },
             title = { Text("Pair with ${prompt.deviceName}?") },
             text = {
                 Column {
-                    Text("Only pair if this code matches the one shown on ${prompt.deviceName}:",
+                    Text("Only pair if this code matches the one shown on ${prompt.deviceName}. Confirm on both devices within 60 seconds.",
                         color = TextMuted, fontSize = 13.sp)
                     Spacer(Modifier.height(12.dp))
                     Text(prompt.code, color = Cyan, fontSize = 30.sp,
@@ -485,12 +485,12 @@ private fun ConduitScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { ConduitRuntime.answerPairing(true) }) {
+                TextButton(onClick = { ConduitRuntime.answerPairing(prompt, true) }) {
                     Text("Pair", color = Cyan, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { ConduitRuntime.answerPairing(false) }) {
+                TextButton(onClick = { ConduitRuntime.answerPairing(prompt, false) }) {
                     Text("Reject", color = Warn)
                 }
             },

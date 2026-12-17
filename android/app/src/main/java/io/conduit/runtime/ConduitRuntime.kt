@@ -3,6 +3,7 @@ package io.conduit.runtime
 import io.conduit.features.FileFeature
 import io.conduit.model.DeviceInfo
 import io.conduit.network.ConduitNode
+import io.conduit.network.PairingPrompt
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,19 +25,18 @@ object ConduitRuntime {
     val connectedIds = MutableStateFlow<Set<String>>(emptySet())
     val lastEvent = MutableStateFlow("")
 
-    /** A pending incoming pair request awaiting the user's confirm/reject. Null when none. */
+    /** A pending numeric comparison awaiting the user's confirm or reject. */
     val pendingPairing = MutableStateFlow<PairingPrompt?>(null)
 
-    /** Surface an incoming pair request to the UI; [respond] sends the accept/reject decision. */
-    fun requestPairing(deviceName: String, code: String, respond: (Boolean) -> Unit) {
-        pendingPairing.value = PairingPrompt(deviceName, code, respond)
+    @Synchronized
+    fun requestPairing(prompt: PairingPrompt) {
+        if (prompt.closed.isCompleted) return
+        pendingPairing.value = prompt
+        prompt.closed.invokeOnCompletion { pendingPairing.compareAndSet(prompt, null) }
     }
 
-    /** The user answered the pairing dialog. */
-    fun answerPairing(accept: Boolean) {
-        val prompt = pendingPairing.value ?: return
-        pendingPairing.value = null
-        prompt.respond(accept)
+    fun answerPairing(prompt: PairingPrompt, accept: Boolean) {
+        if (pendingPairing.compareAndSet(prompt, null) && !prompt.closed.isCompleted) prompt.respond(accept)
     }
 
     /** Active file transfers, shown with a progress bar in the UI. */
@@ -173,13 +173,6 @@ object ConduitRuntime {
         connectedCount.value = connected.size
     }
 }
-
-/** An incoming pair request the user must confirm: shows the peer name + 6-digit code. */
-data class PairingPrompt(
-    val deviceName: String,
-    val code: String,
-    val respond: (Boolean) -> Unit,
-)
 
 /** One file found on the connected peer, shown in the search results list. */
 data class SearchResultUi(

@@ -78,11 +78,17 @@ public partial class MainWindow : Window
         return null;
     }
 
-    // ---- Incoming pairing prompt ----------------------------------------------
+    // ---- Pairing prompt -------------------------------------------------------
 
-    private void OnAcceptPairing(object sender, RoutedEventArgs e) => _vm.AcceptPairing();
+    private void OnAcceptPairing(object sender, RoutedEventArgs e) => RespondToPairing(sender, true);
 
-    private void OnRejectPairing(object sender, RoutedEventArgs e) => _vm.RejectPairing();
+    private void OnRejectPairing(object sender, RoutedEventArgs e) => RespondToPairing(sender, false);
+
+    private void RespondToPairing(object sender, bool accepted)
+    {
+        if (sender is System.Windows.Controls.Button { CommandParameter: PairingRequestEventArgs prompt })
+            _vm.RespondToPairing(prompt, accepted);
+    }
 
     // ---- Flyout drawer --------------------------------------------------------
 
@@ -113,10 +119,7 @@ public partial class MainWindow : Window
             }
             else
             {
-                string code = await _node.StartPairingAsync(device);
-                MessageBox.Show(
-                    $"Confirm this code on {device.Name}:\n\n        {code}",
-                    "Pair device");
+                await _node.StartPairingAsync(device);
             }
         }
         catch (Exception ex)

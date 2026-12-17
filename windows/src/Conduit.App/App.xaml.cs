@@ -67,10 +67,10 @@ public partial class App : Application
         {
             _store = new AppStore().Load();
             _node = new ConduitNode(_store);
-            // Incoming pair request: bring the window to the front so the in-app pairing prompt
-            // (shown by MainViewModel, which confirms the 6-digit code) is visible. The accept/
-            // reject decision is handled there, asynchronously — not by a blocking MessageBox.
-            _node.PairingRequested += (_, _) => Dispatcher.Invoke(ShowWindow);
+            _node.PairingRequested += (_, prompt) => Dispatcher.Invoke(() =>
+            {
+                if (!prompt.Closed.IsCancellationRequested) ShowWindow();
+            });
 
             _tray = CreateTray();
             Notifications = new NotificationService(_tray);
