@@ -22,7 +22,6 @@ public sealed class FeatureCoordinator
     private readonly MediaService _media;
     private readonly PowerService _power;
     private readonly FileTransferService _files;
-    private readonly FileStreamService _stream;
     private readonly FileSearchService _search;
     private readonly NotificationService _notifications;
     private readonly InputService _input = new();
@@ -30,8 +29,6 @@ public sealed class FeatureCoordinator
     private readonly Dictionary<(CancellationToken Session, string Button), CancellationTokenRegistration> _heldButtons = new();
     private readonly Dictionary<PeerConnection, int> _featureWork = new();
 
-    // Files at least this big take the fast raw-stream path; smaller ones stay on the simple chunked path.
-    private const long StreamThreshold = 1 * 1024 * 1024;
 
     // In-flight searches we're serving for the peer, keyed by requestId, so a cancel can abort them.
     private readonly ConcurrentDictionary<(CancellationToken Session, string Id), CancellationTokenSource> _searchCancels = new();
@@ -55,7 +52,6 @@ public sealed class FeatureCoordinator
         MediaService media,
         PowerService power,
         FileTransferService files,
-        FileStreamService stream,
         FileSearchService search,
         NotificationService notifications)
     {
@@ -64,14 +60,12 @@ public sealed class FeatureCoordinator
         _media = media;
         _power = power;
         _files = files;
-        _stream = stream;
         _search = search;
         _notifications = notifications;
 
         _node.PacketReceived += OnPacket;
         _clipboard.LocalClipboardChanged += OnLocalClipboard;
         _files.Progress += (_, p) => FileProgress?.Invoke(this, p);
-        _stream.Progress += (_, p) => FileProgress?.Invoke(this, p);
     }
 
     private void OnLocalClipboard(object? sender, string text)
@@ -123,17 +117,12 @@ public sealed class FeatureCoordinator
                     break;
 
                 case PacketType.FileOffer:
-                    // A stream offer means the bytes come over the raw fast port, not as chunks here.
-                    if (packet.GetBool("stream"))
-                        _stream.RegisterIncoming(packet.GetString("transferId") ?? "", e.Session,
-                            packet.GetString("name") ?? "conduit-file", packet.GetLong("size"));
-                    else
-                        _files.HandlePacket(packet, e.Session.Closed);
-                    break;
-
+                case PacketType.FileAccept:
                 case PacketType.FileChunk:
                 case PacketType.FileComplete:
-                    _files.HandlePacket(packet, e.Session.Closed);
+                case PacketType.FileResult:
+                case PacketType.FileCancel:
+                    _files.HandlePacket(packet, e.Session);
                     break;
 
                 case PacketType.FileSearch:
@@ -150,7 +139,8 @@ public sealed class FeatureCoordinator
 
                 case PacketType.FileRequest:
                 {
-                    var path = _search.Resolve(packet.GetString("id") ?? "");
+                    if (!e.Session.SupportsVerifiedFiles) break;
+                    var path = _search.TakeDownload(packet.GetString("id") ?? "", e.Session);
                     if (path is not null) _ = RunFeature(e.Session, () => SendFileAsync(e.Session, path));
                     else _log.Warning("file-request for unknown id ignored");
                     break;
@@ -210,18 +200,11 @@ public sealed class FeatureCoordinator
 
     /// <summary>Sends a file, choosing the fast raw-stream path for big files and chunks for small ones.</summary>
     public Task SendFileAsync(string deviceId, string path) =>
-        _node.AuthenticatedSessionFor(deviceId) is { } session ? SendFileAsync(session, path) : Task.CompletedTask;
+        _files.SendFileAsync(deviceId, path);
 
-    private Task SendFileAsync(PeerConnection session, string path)
-    {
-        try
-        {
-            if (new FileInfo(path).Length >= StreamThreshold)
-                return _stream.SendFileAsync(session, path);
-        }
-        catch { /* fall through to the chunked path */ }
-        return _files.SendFileAsync(session, path);
-    }
+    private Task SendFileAsync(PeerConnection session, string path) => _files.SendFileAsync(session, path);
+
+    public void CancelFileTransfer(string id) => _ = Task.Run(() => _files.Cancel(id));
 
     public Task<bool> SendClipboardAsync(string deviceId, string text) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.Clipboard, b =>
@@ -454,7 +437,7 @@ public sealed class FeatureCoordinator
         {
             try
             {
-                var (results, truncated) = _search.Search(query, cts.Token);
+                var (results, truncated) = _search.Search(query, session, cts.Token);
                 if (cts.IsCancellationRequested) return; // stopped by the peer — don't reply
                 await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileSearchResult, b =>
                 {
@@ -543,7 +526,7 @@ public sealed class FeatureCoordinator
         if (!session.IsAuthenticated) return;
         try
         {
-            var listing = _search.List(token);
+            var listing = _search.List(token, session);
             await session.SendAuthenticatedAsync(Packet.Create(PacketType.DirListResult, b =>
             {
                 b["requestId"] = requestId;

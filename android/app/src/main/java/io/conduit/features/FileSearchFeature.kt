@@ -7,8 +7,11 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import io.conduit.logging.ConduitLog
+import io.conduit.network.PeerConnection
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 /**
  * Backs the cross-device file-search feature on the phone: finds files whose name contains a
@@ -47,8 +50,9 @@ class FileSearchFeature(private val context: Context) {
     )
 
     // Opaque id -> content URI, bounded so stale tokens age out (insertion-ordered = FIFO).
-    private val tokens = object : LinkedHashMap<String, Uri>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Uri>?) = size > MAX_TOKENS
+    private data class DownloadGrant(val uri: Uri, val owner: WeakReference<PeerConnection>, val created: Long)
+    private val tokens = object : LinkedHashMap<String, DownloadGrant>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DownloadGrant>?) = size > MAX_TOKENS
     }
 
     // Opaque id -> folder, for the remote browser. A bigger budget so a deep browse stack stays valid.
@@ -62,17 +66,17 @@ class FileSearchFeature(private val context: Context) {
      * — everything); otherwise we fall back to MediaStore (media + Downloads only).
      */
     @Synchronized
-    fun search(query: String, isCancelled: () -> Boolean = { false }): Pair<List<Result>, Boolean> {
+    fun search(query: String, owner: PeerConnection, isCancelled: () -> Boolean = { false }): Pair<List<Result>, Boolean> {
         val q = query.trim()
         if (q.length < MIN_QUERY_LEN) return emptyList<Result>() to false
-        return if (hasAllFilesAccess()) searchFileSystem(q, isCancelled) else searchMediaStore(q, isCancelled)
+        return if (hasAllFilesAccess()) searchFileSystem(q, owner, isCancelled) else searchMediaStore(q, owner, isCancelled)
     }
 
     private fun hasAllFilesAccess(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
 
     /** Recursively walks shared storage (skipping the app-private Android/ tree) for name matches. */
-    private fun searchFileSystem(q: String, isCancelled: () -> Boolean): Pair<List<Result>, Boolean> {
+    private fun searchFileSystem(q: String, owner: PeerConnection, isCancelled: () -> Boolean): Pair<List<Result>, Boolean> {
         val results = mutableListOf<Result>()
         val root = Environment.getExternalStorageDirectory() ?: return results to false
         val needle = q.lowercase()
@@ -88,8 +92,7 @@ class FileSearchFeature(private val context: Context) {
                     if (!(f.parentFile == root && f.name == "Android")) stack.addLast(f)
                 } else if (f.name.lowercase().contains(needle)) {
                     if (results.size >= MAX_RESULTS) { truncated = true; break }
-                    val token = UUID.randomUUID().toString().replace("-", "")
-                    tokens[token] = Uri.fromFile(f)
+                    val token = registerFile(Uri.fromFile(f), owner)
                     results.add(Result(token, f.name, f.length(), f.parentFile?.name ?: "", guessMime(f.name)))
                 }
             }
@@ -99,7 +102,7 @@ class FileSearchFeature(private val context: Context) {
         return results to truncated
     }
 
-    private fun searchMediaStore(q: String, isCancelled: () -> Boolean): Pair<List<Result>, Boolean> {
+    private fun searchMediaStore(q: String, owner: PeerConnection, isCancelled: () -> Boolean): Pair<List<Result>, Boolean> {
         val results = mutableListOf<Result>()
         val collection = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(
@@ -130,8 +133,7 @@ class FileSearchFeature(private val context: Context) {
                     val uri = ContentUris.withAppendedId(collection, c.getLong(idCol))
                     val relPath = if (pathCol >= 0) c.getString(pathCol) ?: "" else ""
                     val folder = relPath.trimEnd('/').substringAfterLast('/')
-                    val token = UUID.randomUUID().toString().replace("-", "")
-                    tokens[token] = uri
+                    val token = registerFile(uri, owner)
                     results.add(Result(token, name, size, folder, mime))
                 }
             }
@@ -142,9 +144,15 @@ class FileSearchFeature(private val context: Context) {
         return results to truncated
     }
 
-    /** The content URI for an id we previously returned, or null if unknown/expired. */
+    /** Consumes an unexpired download authorization issued to this authenticated session. */
     @Synchronized
-    fun resolve(id: String): Uri? = tokens[id]
+    fun takeDownload(id: String, owner: PeerConnection): Uri? {
+        val grant = tokens[id] ?: return null
+        if (!owner.isAuthenticated || grant.owner.get() !== owner ||
+            System.nanoTime() - grant.created >= TimeUnit.MINUTES.toNanos(10)) return null
+        tokens.remove(id)
+        return grant.uri
+    }
 
     // ---- Directory browsing ----------------------------------------------------
 
@@ -157,20 +165,20 @@ class FileSearchFeature(private val context: Context) {
      * carries the breadcrumb path and the parent token so the requester can navigate up statelessly.
      */
     @Synchronized
-    fun listDir(token: String?): Listing {
+    fun listDir(token: String?, owner: PeerConnection): Listing {
         val t = token?.trim().orEmpty()
-        if (t.isEmpty() || t == ROOT_TOKEN) return listRoots()
+        if (t.isEmpty() || t == ROOT_TOKEN) return listRoots(owner)
         val dir = dirTokens[t]
         if (dir == null || !dir.isDirectory) {
             return Listing("", "", ROOT_TOKEN, emptyList(), "That folder is no longer available.")
         }
-        return listChildren(dir)
+        return listChildren(dir, owner)
     }
 
-    private fun listRoots(): Listing {
+    private fun listRoots(owner: PeerConnection): Listing {
         if (hasAllFilesAccess()) {
             val root = Environment.getExternalStorageDirectory()
-            if (root != null && root.isDirectory) return listChildren(root)
+            if (root != null && root.isDirectory) return listChildren(root, owner)
         }
         // Scoped storage: no real tree, so offer the standard public folders we can read.
         val entries = mutableListOf<Entry>()
@@ -190,7 +198,7 @@ class FileSearchFeature(private val context: Context) {
         return Listing("Internal storage", "Internal storage", null, entries, error)
     }
 
-    private fun listChildren(dir: File): Listing {
+    private fun listChildren(dir: File, owner: PeerConnection): Listing {
         val children = dir.listFiles()
             ?: return Listing(dirName(dir), breadcrumb(dir), parentToken(dir), emptyList(), "Couldn't read that folder.")
         val entries = mutableListOf<Entry>()
@@ -202,7 +210,7 @@ class FileSearchFeature(private val context: Context) {
         }
         for (f in files) {
             if (entries.size >= MAX_ENTRIES) break
-            entries.add(Entry(registerFile(f), f.name, false, f.length(), guessMime(f.name)))
+            entries.add(Entry(registerFile(Uri.fromFile(f), owner), f.name, false, f.length(), guessMime(f.name)))
         }
         log.i("Listed ${dir.path} -> ${entries.size} entr(ies)")
         return Listing(dirName(dir), breadcrumb(dir), parentToken(dir), entries, null)
@@ -239,9 +247,9 @@ class FileSearchFeature(private val context: Context) {
         return token
     }
 
-    private fun registerFile(f: File): String {
+    private fun registerFile(uri: Uri, owner: PeerConnection): String {
         val token = UUID.randomUUID().toString().replace("-", "")
-        tokens[token] = Uri.fromFile(f)
+        tokens[token] = DownloadGrant(uri, WeakReference(owner), System.nanoTime())
         return token
     }
 

@@ -1,5 +1,6 @@
 using System.IO;
 using Conduit.Core.Logging;
+using Conduit.Core.Networking;
 using Serilog;
 
 namespace Conduit.App.Services;
@@ -32,7 +33,8 @@ public sealed class FileSearchService
 
     private readonly ILogger _log = ConduitLog.For("FileSearch");
     private readonly object _gate = new();
-    private readonly Dictionary<string, string> _tokens = new();
+    private sealed record DownloadGrant(string Path, WeakReference<PeerConnection> Owner, long CreatedAt);
+    private readonly Dictionary<string, DownloadGrant> _tokens = new();
     private readonly Queue<string> _tokenOrder = new();
     private readonly Dictionary<string, string> _dirTokens = new();
     private readonly Queue<string> _dirTokenOrder = new();
@@ -41,7 +43,7 @@ public sealed class FileSearchService
     private static readonly string[] Roots = BuildRoots();
 
     /// <summary>Finds files whose name contains <paramref name="query"/>; registers each as a token.</summary>
-    public (IReadOnlyList<Result> Results, bool Truncated) Search(string query, CancellationToken ct = default)
+    public (IReadOnlyList<Result> Results, bool Truncated) Search(string query, PeerConnection owner, CancellationToken ct = default)
     {
         var results = new List<Result>();
         query = (query ?? "").Trim();
@@ -62,8 +64,7 @@ public sealed class FileSearchService
                 try { size = new FileInfo(path).Length; }
                 catch { continue; } // vanished or unreadable between listing and stat
 
-                var id = Guid.NewGuid().ToString("N");
-                Register(id, path);
+                var id = Register(path, owner);
                 results.Add(new Result(id, name, size, FolderLabel(path), MimeFor(name)));
             }
             if (truncated) break;
@@ -74,10 +75,17 @@ public sealed class FileSearchService
         return (results, truncated);
     }
 
-    /// <summary>Full path for an id we previously returned, or null if unknown/expired.</summary>
-    public string? Resolve(string id)
+    /// <summary>Consumes an unexpired download authorization issued to this authenticated session.</summary>
+    public string? TakeDownload(string id, PeerConnection owner)
     {
-        lock (_gate) return _tokens.TryGetValue(id, out var path) ? path : null;
+        lock (_gate)
+        {
+            if (!owner.IsAuthenticated || !_tokens.TryGetValue(id, out var grant) ||
+                !grant.Owner.TryGetTarget(out var session) || session != owner ||
+                Environment.TickCount64 - grant.CreatedAt >= TimeSpan.FromMinutes(10).TotalMilliseconds) return null;
+            _tokens.Remove(id);
+            return grant.Path;
+        }
     }
 
     // ---- Directory browsing ----------------------------------------------------
@@ -90,20 +98,20 @@ public sealed class FileSearchService
     /// ever descend or pull something we just offered. The reply also carries the breadcrumb path
     /// and the parent token, so the requester can navigate "up" without tracking any state.
     /// </summary>
-    public Listing List(string? token)
+    public Listing List(string? token, PeerConnection owner)
     {
         token = (token ?? "").Trim();
-        if (token.Length == 0) return ListDir(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        if (token.Length == 0) return ListDir(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), owner);
         if (token == RootToken) return ListRoots();
 
         var dir = ResolveDir(token);
         if (dir is null || !Directory.Exists(dir))
             return new Listing("", "", RootToken, Array.Empty<Entry>(), "That folder is no longer available.");
-        return ListDir(dir);
+        return ListDir(dir, owner);
     }
 
     /// <summary>Lists one real directory, computing its breadcrumb and the token to go up.</summary>
-    private Listing ListDir(string dir)
+    private Listing ListDir(string dir, PeerConnection owner)
     {
         if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
             return new Listing("", "This PC", RootToken, Array.Empty<Entry>(), "That folder is no longer available.");
@@ -123,7 +131,7 @@ public sealed class FileSearchService
                 try { size = new FileInfo(file).Length; }
                 catch { continue; } // vanished or unreadable between listing and stat
                 var name = Path.GetFileName(file);
-                entries.Add(new Entry(Register(file), name, false, size, MimeFor(name)));
+                entries.Add(new Entry(Register(file, owner), name, false, size, MimeFor(name)));
             }
         }
         catch (Exception ex)
@@ -228,22 +236,17 @@ public sealed class FileSearchService
     }
 
     /// <summary>Registers a file under a fresh token and returns it.</summary>
-    private string Register(string path)
+    private string Register(string path, PeerConnection owner)
     {
         var id = Guid.NewGuid().ToString("N");
-        Register(id, path);
-        return id;
-    }
-
-    private void Register(string id, string path)
-    {
         lock (_gate)
         {
-            _tokens[id] = path;
+            _tokens[id] = new(path, new(owner), Environment.TickCount64);
             _tokenOrder.Enqueue(id);
             while (_tokenOrder.Count > MaxTokens)
                 _tokens.Remove(_tokenOrder.Dequeue());
         }
+        return id;
     }
 
     /// <summary>Recursively lists files, quietly skipping folders we can't read.</summary>

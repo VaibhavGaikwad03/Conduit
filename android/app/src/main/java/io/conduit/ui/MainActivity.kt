@@ -121,6 +121,7 @@ import io.conduit.runtime.ConduitRuntime
 import io.conduit.runtime.BrowseEntryUi
 import io.conduit.runtime.SearchResultUi
 import io.conduit.runtime.TransferUi
+import io.conduit.features.TransferState
 import io.conduit.service.ConduitService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -181,9 +182,8 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        // Pre-Android-10 needs this to write received files into public Downloads.
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         permissionLauncher.launch(perms.toTypedArray())
     }
@@ -1370,7 +1370,7 @@ private fun BrowseEntryItem(
     onEnter: (BrowseEntryUi) -> Unit,
     onDownload: (BrowseEntryUi) -> Unit,
 ) {
-    val downloading = xfer != null && !xfer.done && !xfer.failed
+    val downloading = xfer != null && !xfer.finished
     Row(
         Modifier
             .fillMaxWidth()
@@ -1410,6 +1410,7 @@ private fun BrowseEntryItem(
             }
             xfer?.done == true -> Text("Saved ✓", color = Success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             xfer?.failed == true -> Text("Failed", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+            xfer?.state == TransferState.CANCELLED -> Text("Cancelled", color = TextMuted, fontSize = 12.sp)
             else -> OutlinedButton(
                 onClick = { onDownload(e) },
                 shape = RoundedCornerShape(10.dp),
@@ -1532,10 +1533,14 @@ private fun TransferItem(t: TransferUi) {
         t.done -> Success
         else -> Cyan
     }
-    val status = when {
-        t.failed -> "Failed"
-        t.done -> if (t.sending) "Sent ✓" else "Saved to Downloads ✓"
-        else -> "${if (t.sending) "Sending" else "Receiving"} · ${t.percent}%"
+    val status = when (t.state) {
+        TransferState.OFFERED -> if (t.sending) "Waiting for acceptance" else "Checking offer"
+        TransferState.ACCEPTED -> "Accepted"
+        TransferState.VERIFYING -> if (t.sending) "Waiting for verification" else "Verifying"
+        TransferState.COMPLETED -> if (t.sending) "Sent ✓" else "Saved ✓"
+        TransferState.FAILED -> t.reason ?: "Failed"
+        TransferState.CANCELLED -> t.reason ?: "Cancelled"
+        TransferState.TRANSFERRING -> "${if (t.sending) "Sending" else "Receiving"} · ${t.percent}%"
     }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1545,6 +1550,7 @@ private fun TransferItem(t: TransferUi) {
                 modifier = Modifier.weight(1f).padding(end = 8.dp),
             )
             Text(status, color = if (t.done) Success else TextMuted, fontSize = 12.sp)
+            if (!t.finished) TextButton(onClick = { ConduitRuntime.files?.cancel(t.id) }) { Text("Cancel") }
         }
         LinearProgressIndicator(
             progress = { t.percent / 100f },

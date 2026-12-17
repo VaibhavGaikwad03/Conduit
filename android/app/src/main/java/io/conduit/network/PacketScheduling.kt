@@ -19,10 +19,10 @@ internal object PacketScheduling {
         PacketType.SCREEN_START, PacketType.SCREEN_STOP, PacketType.DESKTOP_START, PacketType.DESKTOP_STOP,
         PacketType.FILE_SEARCH, PacketType.FILE_SEARCH_CANCEL, PacketType.DIR_LIST, PacketType.FILE_REQUEST ->
             PacketPriority.INTERACTIVE
-        PacketType.FILE_OFFER, PacketType.FILE_CHUNK, PacketType.FILE_COMPLETE, PacketType.FILE_SEARCH_RESULT,
-        PacketType.DIR_LIST_RESULT, PacketType.SMS_LIST -> PacketPriority.BULK
+        PacketType.FILE_OFFER, PacketType.FILE_CHUNK, PacketType.FILE_COMPLETE, PacketType.FILE_CANCEL,
+        PacketType.FILE_SEARCH_RESULT, PacketType.DIR_LIST_RESULT, PacketType.SMS_LIST -> PacketPriority.BULK
         PacketType.BATTERY, PacketType.DEVICE_STATUS, PacketType.MEDIA_STATE,
-        PacketType.CLIPBOARD, PacketType.NOTIFICATION -> PacketPriority.NORMAL
+        PacketType.CLIPBOARD, PacketType.NOTIFICATION, PacketType.FILE_ACCEPT, PacketType.FILE_RESULT -> PacketPriority.NORMAL
         else -> if (bytes >= 32 * 1024) PacketPriority.BULK else PacketPriority.NORMAL
     }
 

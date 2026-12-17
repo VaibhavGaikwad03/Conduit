@@ -21,6 +21,7 @@ public sealed class DeviceRow : INotifyPropertyChanged
     private string _status = "";
     public string Status { get => _status; set => Set(ref _status, value); }
 
+
     private bool _connected;
     public bool Connected { get => _connected; set { Set(ref _connected, value); OnChanged(nameof(StatusBrush)); OnChanged(nameof(ActionText)); } }
     public ConnectionState ConnectionState { get; set; }
@@ -50,6 +51,9 @@ public sealed class TransferRow : INotifyPropertyChanged
 {
     public required string Id { get; init; }
     public required string Name { get; init; }
+
+    private bool _canCancel;
+    public bool CanCancel { get => _canCancel; set => Set(ref _canCancel, value); }
 
     private int _percent;
     public int Percent { get => _percent; set => Set(ref _percent, value); }
@@ -259,7 +263,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         _node.DevicesChanged += (_, _) => Application.Current.Dispatcher.InvokeAsync(RefreshDevices);
         _coordinator.StatusChanged += (_, _) => Dispatch(UpdateStatus);
-        _coordinator.FileProgress += (_, p) => Dispatch(() => OnFileProgress(p));
+        _coordinator.FileProgress += (_, p) => Application.Current.Dispatcher.BeginInvoke(() => OnFileProgress(p));
         _coordinator.SearchResults += (_, r) => Dispatch(() => OnSearchResults(r));
         _coordinator.DirListing += (_, d) => Dispatch(() => OnDirListing(d));
         _node.PairingRequested += (_, args) =>
@@ -284,14 +288,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
 
         row.Percent = p.Percent;
-        row.Status = p.Failed
-            ? "Failed"
-            : p.Done
-                ? (p.IsSending ? "Sent ✓" : "Saved to Downloads ✓")
-                : $"{(p.IsSending ? "Sending" : "Receiving")} · {p.Percent}%";
+        row.Status = p.State switch
+        {
+            TransferState.Offered => p.IsSending ? "Waiting for acceptance" : "Checking offer",
+            TransferState.Accepted => "Accepted",
+            TransferState.Verifying => p.IsSending ? "Waiting for verification" : "Verifying",
+            TransferState.Completed => p.IsSending ? "Sent ✓" : "Saved to Downloads ✓",
+            TransferState.Failed => p.Reason ?? "Failed",
+            TransferState.Cancelled => p.Reason ?? "Cancelled",
+            _ => $"{(p.IsSending ? "Sending" : "Receiving")} · {p.Percent}%"
+        };
+        row.CanCancel = !p.Finished;
         row.BarBrush = p.Failed ? RedBrush : p.Done ? GreenBrush : CyanBrush;
 
-        if (p.Done || p.Failed)
+        if (p.Finished)
         {
             var finished = row;
             _ = Task.Delay(4000).ContinueWith(_ => Dispatch(() =>
@@ -301,6 +311,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }));
         }
     }
+
+    public void CancelFileTransfer(string id) => _coordinator.CancelFileTransfer(id);
 
     /// <summary>Clears the results and shows a searching state; called when a search is fired.</summary>
     public void BeginSearch(string requestId)

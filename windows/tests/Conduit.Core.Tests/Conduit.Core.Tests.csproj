@@ -11,5 +11,8 @@
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
     <ProjectReference Include="../../src/Conduit.Core/Conduit.Core.csproj" />
+    <Compile Include="../../src/Conduit.App/Services/FileTransferService.cs" Link="FileTransferService.cs" />
+    <Compile Include="../../src/Conduit.App/Services/FileStreamService.cs" Link="FileStreamService.cs" />
+    <Compile Include="../../src/Conduit.App/Services/FileTransferPolicy.cs" Link="FileTransferPolicy.cs" />
   </ItemGroup>
 </Project>

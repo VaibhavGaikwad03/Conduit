@@ -17,8 +17,11 @@ public static class PacketType
     public const string Pong = "pong";
     public const string Clipboard = "clipboard";
     public const string FileOffer = "file-offer";
+    public const string FileAccept = "file-accept";
     public const string FileChunk = "file-chunk";
     public const string FileComplete = "file-complete";
+    public const string FileResult = "file-result";
+    public const string FileCancel = "file-cancel";
     public const string FileSearch = "file-search";
     public const string FileSearchResult = "file-search-result";
     public const string FileSearchCancel = "file-search-cancel";

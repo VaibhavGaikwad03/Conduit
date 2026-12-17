@@ -100,6 +100,14 @@ class PeerConnection(
     internal var reserveSession: ((PeerConnection) -> Boolean)? = null
 
     internal val fileStreamKey get() = if (isAuthenticated) streamKey?.copyOf() else null
+    internal var supportsVerifiedFiles = false
+        private set
+
+    internal fun deriveVerifiedFileKey(label: String, context: ByteArray): ByteArray {
+        val root = streamKey?.takeIf { isAuthenticated && supportsVerifiedFiles }
+            ?: throw IOException("Verified file session unavailable")
+        return CryptoService.deriveSessionKey(root, label, context)
+    }
 
     var onPacket: ((Packet) -> Unit)? = null
     var onHandshaked: ((DeviceInfo) -> Unit)? = null
@@ -169,6 +177,7 @@ class PeerConnection(
             put("deviceType", "android")
             put("protocol", Ports.PROTOCOL_VERSION)
             if (reserveSession != null) put("sessionLifecycle", 1)
+            put("verifiedFiles", 1)
             if (manualConnect) put("manualConnect", true)
             put("publicKey", crypto.publicKeyBase64)
             put("challenge", Base64.encodeToString(ByteArray(32).also(random::nextBytes), Base64.NO_WRAP))
@@ -245,6 +254,8 @@ class PeerConnection(
         receiveCipher = receive
         sendCipher = send
         supportsSelection = packet.getLong("sessionLifecycle") == 1L
+        val fileCapability = packet.body.opt("verifiedFiles")
+        supportsVerifiedFiles = fileCapability == 1 || fileCapability == 1L
         remoteManualConnect = supportsSelection && packet.getBool("manualConnect")
         synchronized(stateLock) { if (isConnected) transition(ConnectionState.ENCRYPTED) }
     }

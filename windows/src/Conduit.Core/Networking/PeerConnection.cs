@@ -79,6 +79,12 @@ public sealed class PeerConnection : IAsyncDisposable
     private long _roundTripMs = -1;
 
     public byte[]? FileStreamKey => IsAuthenticated ? _fileStreamKey?.ToArray() : null;
+    public bool SupportsVerifiedFiles { get; private set; }
+
+    public byte[] DeriveVerifiedFileKey(ReadOnlySpan<byte> label, byte[] context) =>
+        IsAuthenticated && SupportsVerifiedFiles && _fileStreamKey is { } key
+            ? CryptoService.DeriveSessionKey(key, label, context)
+            : throw new IOException("Verified file session unavailable");
     internal VideoSession? Video => IsAuthenticated && !_videoClosed.IsCancellationRequested ? _video : null;
     internal void RevokeVideo() => _videoClosed.Cancel();
     internal Task HandshakeFinished => _handshakeFinished.Task;
@@ -186,6 +192,7 @@ public sealed class PeerConnection : IAsyncDisposable
             b["publicKey"] = _crypto.PublicKeyBase64;
             b["challenge"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
             if (ReserveSession is not null) b["sessionLifecycle"] = 1;
+            b["verifiedFiles"] = 1;
             if (_manualConnect) b["manualConnect"] = true;
         });
         byte[] localIdentity = Encoding.UTF8.GetBytes(identity.ToJson());
@@ -268,6 +275,8 @@ public sealed class PeerConnection : IAsyncDisposable
         _receiveCipher = receiveCipher;
         _sendCipher = sendCipher;
         SupportsSelection = packet.GetLong("sessionLifecycle") == 1;
+        SupportsVerifiedFiles = packet.Body["verifiedFiles"] is System.Text.Json.Nodes.JsonValue capability &&
+            capability.TryGetValue<long>(out var version) && version == 1;
         RemoteManualConnect = SupportsSelection && packet.GetBool("manualConnect");
         lock (_stateLock)
             if (IsConnected) Transition(ConnectionState.Encrypted);

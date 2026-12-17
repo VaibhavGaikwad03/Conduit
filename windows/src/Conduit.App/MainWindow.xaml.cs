@@ -94,6 +94,11 @@ public partial class MainWindow : Window
 
     private void OnToggleDrawer(object sender, RoutedEventArgs e) => _vm.DrawerOpen = !_vm.DrawerOpen;
 
+    private void CancelTransfer_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button { Tag: string id }) _vm.CancelFileTransfer(id);
+    }
+
     private void OnCloseDrawer(object sender, RoutedEventArgs e) => _vm.DrawerOpen = false;
 
     private void OnCloseDrawer(object sender, System.Windows.Input.MouseButtonEventArgs e) => _vm.DrawerOpen = false;

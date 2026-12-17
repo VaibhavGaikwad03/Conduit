@@ -84,13 +84,16 @@ Every decrypted payload is a JSON object with this envelope:
 | `ping`                | both             | `{}` |
 | `pong`                | both             | `{ replyTo }` — the matching ping envelope ID |
 | `clipboard`           | both             | `{ content, contentType: "text" }` |
-| `file-offer`          | both             | `{ transferId, name, size, mime, stream? }` — `stream:true` means the bytes come over the raw file-stream port (5465), not as `file-chunk`s |
-| `file-chunk`          | both             | `{ transferId, seq, dataB64 }` |
-| `file-complete`       | both             | `{ transferId, ok, sha256 }` |
+| `file-offer`          | sender → receiver | `{ transferId, name, size, stream }` |
+| `file-accept`         | receiver → sender | `{ transferId, grant, blockBytes }` |
+| `file-chunk`          | sender → receiver | `{ transferId, seq, dataB64 }` for the control-channel path |
+| `file-complete`       | sender → receiver | `{ transferId, size, chunks, sha256 }` for the control-channel path |
+| `file-result`         | receiver → sender | `{ transferId, ok: true, size, sha256 }` after publishing, or `{ transferId, ok: false, reason }` |
+| `file-cancel`         | both             | `{ transferId, sending, failed }` |
 | `file-search`         | both             | `{ requestId, query }` — ask the peer to search its files by filename substring |
 | `file-search-result`  | both             | `{ requestId, truncated, results: [{ id, name, size, folder, mime }] }` — reply to `file-search` |
 | `file-search-cancel`  | both             | `{ requestId }` — ask the peer to stop the search with this id; it aborts the in-flight walk and sends no result |
-| `file-request`        | both             | `{ id }` — ask the peer to send a file it returned in a `file-search-result` or `dir-list-result` (streamed via `file-offer`/`file-chunk`/`file-complete`) |
+| `file-request`        | both             | `{ id }` starts a verified transfer using a download token from `file-search-result` or `dir-list-result` |
 | `dir-list`            | both             | `{ requestId, token }` — ask the peer to list a directory. `token`: empty = the default landing folder; `"@root"` = the top level; otherwise a folder token from a prior result |
 | `dir-list-result`     | both             | `{ requestId, token, name, path, parent?, error?, entries: [{ name, isDir, token, size, mime }] }` — reply to `dir-list`. `path` is the breadcrumb; `parent` is the token to go up (absent at the top); each entry's `token` descends (folders) or downloads (files) |
 | `open-link`           | both             | `{ url }` — open this URL in the peer's default browser (only `http`/`https` are honored) |
@@ -136,7 +139,9 @@ via an Accessibility Service the user enables once; if it isn't enabled, the pho
 (the phone via MediaStore — Downloads/Documents/media; Windows across the user folders). Each
 result `id` is an **opaque random token** the responder maps to a local path/URI and remembers
 briefly; a `file-request` is honored only for a token from a recent result, so a peer can never
-pull an arbitrary path. Downloads reuse the normal `file-offer`/`file-chunk`/`file-complete` flow.
+pull an arbitrary path. Each download token is valid once on the authenticated control session
+that received it and expires after ten minutes. Refresh the search or directory to request the
+file again. Downloads use the verified transfer flow below.
 
 **Remote file browser** (`dir-list`) walks the *other* device's folders one level at a time. A
 `dir-list` with an empty `token` opens the **default landing folder** (Windows: the user's home
@@ -149,26 +154,84 @@ responder just handed out, a peer can never list or pull an arbitrary path. The 
 returns the breadcrumb `path` and the `parent` token for the folder it listed, so the requester
 stays stateless — "up" just lists `parent`, which climbs from the home folder out to the drive list.
 
-**Fast file streaming** (port 5465) is the large-file path. Base64 chunks inside the JSON session
-are fine for small files but slow for gigabytes (33% base64 overhead, a JSON packet + GCM frame per
-64 KB, heavy allocations). So for files past a size threshold the sender announces the transfer with
-a `file-offer` carrying `stream:true`, then opens a **separate raw TCP connection to the receiver's
-port 5465** and streams the bytes there. The wire format on that socket is length-prefixed frames
-(same 4-byte big-endian prefix as §2):
+### Verified file transfers
+
+Protocol v4 peers advertise the integer `verifiedFiles: 1` in their transcript-bound
+`identity`. File transfers require this capability on both ends and a live, pinned, authenticated
+control session. Update both peers to transfer files. The apps decline the previous
+unacknowledged transfer format and the `CFS1` listener format. Pairings and other v4 features
+continue to use their existing wire formats.
+
+The sender chooses a fresh 128-bit `transferId` (32 lowercase hexadecimal characters)
+and offers a single safe filename, an exact nonnegative 64-bit byte count and a boolean
+`stream`. Files of 1 MiB or more use the binary path. The receiver checks filename,
+size, free space and transfer capacity, and allocates a partial file before accepting.
+`file-accept` authorizes the offered transfer in its originating session and supplies a
+fresh 32-byte random `grant` (64 lowercase hexadecimal characters) and the receiver's
+maximum payload per chunk or raw record. The sender can use a smaller payload.
+Offer IDs are single-use in their receiving direction for the lifetime of that session.
+Repeated offers are ignored. Unsolicited packets have no transfer to act on.
+
+The control-channel path sends canonical padded base64 chunks with zero-based consecutive
+64-bit sequence numbers, followed by `file-complete` with the total byte and chunk counts
+and a mandatory lowercase hexadecimal SHA-256 digest. Both ends hash incrementally.
+An empty transfer has no chunks and uses the SHA-256 digest of zero bytes.
+
+The large-file sender waits for `file-accept`, then opens a **dedicated TCP connection to
+receiver port 5465**. The exchange uses §2 length frames for the three routing fields
+and unframed, fixed-width challenge and proof fields.
 
 ```
-frame: "CFS1"                     (magic)
-frame: senderDeviceId             (UTF-8, plaintext — only routes the stream)
-frame: transferId                 (UTF-8, matches the file-offer)
-frame: AES-256-GCM block          (nonce||ct||tag; plaintext up to 1 MB)   ← repeated
-…
-frame: (zero length)              (end of stream)
+sender → receiver: frame("CFS2"), frame(senderDeviceId UTF-8), frame(transferId ASCII)
+receiver → sender: 32-byte random challenge
+sender → receiver: 32-byte sender proof
+receiver → sender: 32-byte receiver proof
+sender → receiver: ordered encrypted data records, then an encrypted 32-byte SHA-256 record
 ```
 
-The receiver looks up the pending `file-offer` by `transferId` and obtains the
-dedicated file-stream key from the sender's live authenticated session. A zero-length
-frame marks completion. Each block has a GCM tag, and the receiver checks the byte
-count against the offered `size`.
+The routing IDs only locate an accepted offer on the current control session. Both sides
+derive independent 32-byte outputs from that session's file-stream key using the §5
+SP 800-108 KDF with context `binaryTransferId || binaryGrant || challenge` and the
+ASCII labels `Conduit/4 file sender proof`, `Conduit/4 file receiver proof` and
+`Conduit/4 file records`. Proofs are compared in constant time. The receiver claims the
+offer exactly once after the sender proof succeeds. A proof captured on one socket cannot
+satisfy a new challenge or another offer.
+
+Each record is a four-byte big-endian plaintext length, ciphertext of that length,
+and a 16-byte AES-256-GCM tag. The length prefix is associated data. The 96-bit nonce is
+four zero bytes followed by the 64-bit big-endian record sequence starting at zero.
+The sequence must stay within the unsigned 32-bit range for each freshly derived key.
+The next record after exactly the offered number of data bytes must be the 32-byte
+SHA-256 digest. The sender then closes its write side. An early EOF, trailing data,
+incorrect lengths, reordered records, replayed records and invalid tags fail the transfer.
+
+Both paths follow Offered, Accepted, Transferring and Verifying before Completed,
+with Failed and Cancelled as terminal outcomes. Receivers reject unexpected sequences,
+byte counts and digests, then flush and publish through a no-overwrite final operation.
+Windows renames a same-directory `.part` file. Android 10+ publishes a pending MediaStore
+Downloads item with a final name. Android 8–9 uses private storage with a no-overwrite
+link and a FileProvider notification. Failure, cancellation and control-session loss
+clean up the partial file. Only a successful `file-result` with matching size and digest
+completes the sender's UI. A lost result can leave a saved receiver file and a failed
+sender state. The apps do not automatically retry or resume.
+
+Either side can send `file-cancel` on the owning session. `sending` reports the issuer's
+role so concurrent transfers in opposite directions stay isolated. `failed: true`
+indicates a local failure. Cancellation ends the transfer and closes any attached
+binary socket. Publication and cancellation are serialized at the receiver, and a
+late cancellation leaves a completed file in place. A new control session starts with
+no outstanding offers or active transfers.
+
+The apps default to four transfers and four pending receive offers per process, 64 KiB
+control chunks, 1 MiB raw records, 64 GiB per file, a 20 MiB transfer buffer budget
+and a 16 MiB free-space reserve. These limits are configurable through `FileTransferLimits`.
+The transfer buffer budget is a conservative reservation per slot and does not include
+the separately bounded control queues or OS buffers. The receiver reserves space for
+concurrent offers, remembers up to 4096 offer IDs per session, and expires idle transfers
+after 30 seconds. Each raw listener admits at most eight sockets awaiting authentication
+and gives raw handshakes five seconds. The existing control queues enforce their own
+limits. Acceptance and result packets use the normal lane. Offers, chunks,
+completion and cancellation share the FIFO bulk lane.
 
 ## 5. Encryption
 

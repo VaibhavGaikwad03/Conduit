@@ -1,6 +1,7 @@
 package io.conduit.runtime
 
 import io.conduit.features.FileFeature
+import io.conduit.features.TransferState
 import io.conduit.model.ConnectionState
 import io.conduit.model.DeviceInfo
 import io.conduit.network.ConduitNode
@@ -222,9 +223,12 @@ data class TransferUi(
     val sending: Boolean,
     val transferred: Long,
     val total: Long,
-    val done: Boolean = false,
-    val failed: Boolean = false,
+    val state: TransferState,
+    val reason: String? = null,
 ) {
+    val done get() = state == TransferState.COMPLETED
+    val failed get() = state == TransferState.FAILED
+    val finished get() = done || failed || state == TransferState.CANCELLED
     val percent: Int
         get() = when {
             total > 0 -> ((transferred * 100) / total).toInt().coerceIn(0, 100)

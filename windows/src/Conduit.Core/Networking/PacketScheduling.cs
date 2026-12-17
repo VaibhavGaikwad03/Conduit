@@ -21,10 +21,10 @@ internal static class PacketScheduling
         PacketType.ScreenStart or PacketType.ScreenStop or PacketType.DesktopStart or PacketType.DesktopStop or
         PacketType.FileSearch or PacketType.FileSearchCancel or PacketType.DirList or PacketType.FileRequest =>
             PacketPriority.Interactive,
-        PacketType.FileOffer or PacketType.FileChunk or PacketType.FileComplete or
+        PacketType.FileOffer or PacketType.FileChunk or PacketType.FileComplete or PacketType.FileCancel or
         PacketType.FileSearchResult or PacketType.DirListResult or PacketType.SmsList => PacketPriority.Bulk,
         PacketType.Battery or PacketType.DeviceStatus or PacketType.MediaState or
-        PacketType.Clipboard or PacketType.Notification => PacketPriority.Normal,
+        PacketType.Clipboard or PacketType.Notification or PacketType.FileAccept or PacketType.FileResult => PacketPriority.Normal,
         _ => bytes >= 32 * 1024 ? PacketPriority.Bulk : PacketPriority.Normal
     };
 

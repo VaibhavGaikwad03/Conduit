@@ -15,7 +15,7 @@ public partial class App : Application
     private ConduitNode? _node;
     private AppStore? _store;
     private MainWindow? _window;
-    private FileStreamService? _fileStream;
+    private FileTransferService? _files;
 
     // Only one Conduit may run per user (it binds the LAN ports). A second launch signals the
     // running instance to surface its window, then exits. Names are per-user so separate logins
@@ -87,14 +87,12 @@ public partial class App : Application
                 _tray.BalloonTipText = path;
                 _tray.ShowBalloonTip(4000);
             }
-            var files = new FileTransferService(_node, _store.Config.DownloadFolder);
+            var files = _files = new FileTransferService(_node, _store.Config.DownloadFolder);
             files.FileReceived += OnFileReceived;
-            var fileStream = _fileStream = new FileStreamService(_node, _store.Config.DownloadFolder);
-            fileStream.FileReceived += OnFileReceived;
-            fileStream.Start();
+            files.Start();
             var fileSearch = new FileSearchService();
 
-            Coordinator = new FeatureCoordinator(_node, clipboard, media, power, files, fileStream, fileSearch, Notifications);
+            Coordinator = new FeatureCoordinator(_node, clipboard, media, power, files, fileSearch, Notifications);
             Webcam = new WebcamService();
             ScreenMirror = new ScreenMirrorService();
 
@@ -164,7 +162,7 @@ public partial class App : Application
     {
         Webcam?.Stop();
         ScreenMirror?.Stop();
-        _fileStream?.Stop();
+        _files?.Stop();
         if (_node is not null) await _node.DisposeAsync();
         _tray?.Dispose();
         ConduitLog.Shutdown();
@@ -173,6 +171,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _files?.Stop();
         _showRequested?.Dispose();
         _singleInstanceMutex?.Dispose();
         ConduitLog.Shutdown();

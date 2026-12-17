@@ -1,272 +1,224 @@
-using System.Collections.Concurrent;
+using System.Buffers.Binary;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using Conduit.Core.Logging;
-using Conduit.Core.Models;
 using Conduit.Core.Networking;
-using Conduit.Core.Protocol;
-using Conduit.Core.Security;
-using Serilog;
 
 namespace Conduit.App.Services;
 
-/// <summary>
-/// The fast path for large files. Instead of base64 chunks over the JSON session, the bytes stream
-/// raw over a dedicated TCP port (<see cref="ConduitPorts.FileStream"/>) in big AES-256-GCM blocks —
-/// no base64, no per-chunk JSON, far fewer allocations. The sender still announces the transfer with
-/// a <c>file-offer</c> (with <c>stream:true</c>) over the encrypted session; the raw stream is bound
-/// to that offer by transferId and encrypted with the same per-peer key, so it stays end-to-end
-/// secure and a stranger can't inject bytes.
-/// </summary>
-public sealed class FileStreamService
+/// <summary>The authenticated binary data plane for an accepted transfer.</summary>
+internal sealed class FileStreamService(ConduitNode node, FileTransferService files, int port)
 {
-    private const int BlockSize = 1 * 1024 * 1024;         // 1 MB plaintext per encrypted block
-    private static readonly byte[] Magic = "CFS1"u8.ToArray(); // Conduit File Stream v1
-
-    private readonly ILogger _log = ConduitLog.For("FileStream");
-    private readonly ConduitNode _node;
-    private readonly string _downloadFolder;
+    private const int Tag = 16;
+    private const int Hash = 32;
+    private static readonly byte[] Magic = "CFS2"u8.ToArray();
+    private readonly Serilog.ILogger _log = ConduitLog.For("FileStream");
+    private readonly SemaphoreSlim _handshakes = new(8);
+    private readonly CancellationTokenSource _stop = new();
     private TcpListener? _listener;
-    private CancellationTokenSource? _cts;
+    internal bool Listening => Volatile.Read(ref _listener) is not null;
 
-    // Offers we've been told to expect (via file-offer{stream}) but whose stream hasn't arrived yet.
-    private readonly ConcurrentDictionary<string, Pending> _pending = new();
-
-    public event EventHandler<TransferProgress>? Progress;
-    public event EventHandler<string>? FileReceived;
-
-    private sealed record Pending(PeerConnection Session, string Name, long Size);
-
-    public FileStreamService(ConduitNode node, string downloadFolder)
+    internal void Start()
     {
-        _node = node;
-        _downloadFolder = downloadFolder;
-        Directory.CreateDirectory(downloadFolder);
-    }
-
-    public void Start()
-    {
-        _cts = new CancellationTokenSource();
-        _listener = new TcpListener(IPAddress.Any, ConduitPorts.FileStream);
-        _listener.Start();
-        _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
-        _log.Information("File stream listener started on {Port}", ConduitPorts.FileStream);
-    }
-
-    /// <summary>A peer announced (via file-offer{stream}) that it's about to stream this file to us.</summary>
-    public void RegisterIncoming(string transferId, PeerConnection session, string name, long size)
-    {
-        if (string.IsNullOrEmpty(transferId)) return;
-        var clean = Path.GetFileName(name);
-        var pending = new Pending(session, clean, size);
-        if (session.Closed.IsCancellationRequested || !_pending.TryAdd(transferId, pending)) return;
-        Report(new TransferProgress { Id = transferId, Name = clean, IsSending = false, Total = size });
-        // If the raw stream never connects, don't leave the UI stuck at 0%.
-        _ = ExpireOfferAsync(transferId, pending);
-    }
-
-    private async Task ExpireOfferAsync(string transferId, Pending pending)
-    {
-        try { await Task.Delay(20_000, pending.Session.Closed).ConfigureAwait(false); }
-        catch (OperationCanceledException) { }
-        if (_pending.TryRemove(new KeyValuePair<string, Pending>(transferId, pending)))
-        {
-            Report(new TransferProgress { Id = transferId, Name = pending.Name, IsSending = false,
-                Total = pending.Size, Done = true, Failed = true });
-        }
-    }
-
-    // ---- Sending --------------------------------------------------------------
-
-    /// <summary>Announces the file, then streams its bytes raw+encrypted to the peer's stream port.</summary>
-    public Task SendFileAsync(string deviceId, string path) =>
-        _node.AuthenticatedSessionFor(deviceId) is { } session ? SendFileAsync(session, path) : Task.CompletedTask;
-
-    internal async Task SendFileAsync(PeerConnection session, string path)
-    {
-        var info = new FileInfo(path);
-        if (!info.Exists) { _log.Warning("File not found: {Path}", path); return; }
-
-        var key = session.FileStreamKey;
-        var ip = session.RemoteAddress;
-        if (key is null || ip is null)
-        {
-            _log.Warning("No key/ip for {Id}; can't stream {Name}", session.Peer?.DeviceId, info.Name);
-            return;
-        }
-
-        var transferId = Guid.NewGuid().ToString("N");
-        var progress = new TransferProgress { Id = transferId, Name = info.Name, IsSending = true, Total = info.Length };
-        Report(progress);
-        _log.Information("Streaming {Name} ({Size} bytes) to {Id}", info.Name, info.Length, session.Peer?.DeviceId);
-
+        if (_stop.IsCancellationRequested || Listening) return;
+        var listener = new TcpListener(IPAddress.Any, port);
         try
         {
-            var ct = session.Closed;
-            await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileOffer, b =>
-            {
-                b["transferId"] = transferId;
-                b["name"] = info.Name;
-                b["size"] = info.Length;
-                b["mime"] = "application/octet-stream";
-                b["stream"] = true;
-            }));
-            using var client = new TcpClient { SendBufferSize = 1 << 20 };
-            await client.ConnectAsync(ip, ConduitPorts.FileStream, ct);
-            await using var net = client.GetStream();
+            listener.Start(16);
+            Volatile.Write(ref _listener, listener);
+            _ = AcceptAsync(listener, _stop.Token);
+        }
+        catch (SocketException ex)
+        {
+            listener.Stop();
+            _log.Warning("File listener unavailable ({ErrorType})", ex.SocketErrorCode);
+        }
+    }
 
-            // Header: magic, our device id, the transfer id — all plaintext, just to route the stream.
-            await FrameCodec.WriteFrameAsync(net, Magic, ct);
-            await FrameCodec.WriteFrameAsync(net, Encoding.UTF8.GetBytes(_node.Self.DeviceId), ct);
-            await FrameCodec.WriteFrameAsync(net, Encoding.UTF8.GetBytes(transferId), ct);
+    internal void Stop()
+    {
+        _stop.Cancel();
+        Interlocked.Exchange(ref _listener, null)?.Stop();
+    }
 
-            var cipher = new SessionCipher(key);
-            var buffer = new byte[BlockSize];
-            long sent = 0;
-            int lastPercent = -1;
-            await using var fs = File.OpenRead(path);
-            int read;
-            while ((read = await fs.ReadAsync(buffer, ct)) > 0)
+    internal async Task SendAsync(FileTransferService.Transfer t, Stream source)
+    {
+        using var client = new TcpClient();
+        await client.ConnectAsync(t.Session.RemoteAddress!, port, t.Token);
+        using var network = client.GetStream();
+        byte[] context;
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(t.Token))
+        {
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            var ct = deadline.Token;
+            await FrameCodec.WriteFrameAsync(network, Magic, ct);
+            await FrameCodec.WriteFrameAsync(network, Encoding.UTF8.GetBytes(node.Self.DeviceId), ct);
+            await FrameCodec.WriteFrameAsync(network, Encoding.ASCII.GetBytes(t.Id), ct);
+            var challenge = new byte[32];
+            await network.ReadExactlyAsync(challenge, ct);
+            context = Context(t.Id, t.Grant!, challenge);
+            await network.WriteAsync(Key(t.Session, context, "Conduit/4 file sender proof"u8), ct);
+            await VerifyAsync(network, Key(t.Session, context, "Conduit/4 file receiver proof"u8), ct);
+        }
+        using var records = new Records(network, Key(t.Session, context, "Conduit/4 file records"u8), t.Block);
+        var buffer = new byte[t.Block];
+        long remaining = t.Size;
+        while (remaining > 0)
+        {
+            int count = (int)Math.Min(remaining, buffer.Length);
+            await source.ReadExactlyAsync(buffer.AsMemory(0, count), t.Token);
+            files.RecordSent(t, buffer.AsSpan(0, count));
+            await records.WriteAsync(buffer.AsMemory(0, count), t.Token);
+            remaining -= count;
+        }
+        if (await source.ReadAsync(buffer.AsMemory(0, 1), t.Token) != 0)
+            throw new InvalidDataException("Source size changed");
+        await records.WriteAsync(files.MarkSent(t), t.Token);
+        client.Client.Shutdown(SocketShutdown.Send);
+    }
+
+    private async Task AcceptAsync(TcpListener listener, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
             {
-                var plain = read == buffer.Length ? buffer : buffer[..read];
-                await FrameCodec.WriteFrameAsync(net, cipher.Encrypt(plain), ct);
-                sent += read;
-                progress.Transferred = sent;
-                if (progress.Percent != lastPercent) { lastPercent = progress.Percent; Report(progress); }
+                await _handshakes.WaitAsync(ct);
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(ct); }
+                catch { _handshakes.Release(); throw; }
+                _ = ReceiveAsync(client, ct);
             }
-            await FrameCodec.WriteFrameAsync(net, [], ct); // zero-length frame = end of stream
-
-            progress.Transferred = progress.Total;
-            progress.Done = true;
-            Report(progress);
-            _log.Information("Finished streaming {Name}", info.Name);
         }
         catch (Exception ex)
         {
-            _log.Error(ex, "Failed streaming {Name}", info.Name);
-            progress.Failed = true;
-            Report(progress);
+            if (!ct.IsCancellationRequested) _log.Warning("File listener stopped ({ErrorType})", ex.GetType().Name);
         }
-    }
-
-    // ---- Receiving ------------------------------------------------------------
-
-    private async Task AcceptLoopAsync(CancellationToken ct)
-    {
-        while (!ct.IsCancellationRequested)
+        finally
         {
-            try
-            {
-                var client = await _listener!.AcceptTcpClientAsync(ct);
-                _ = Task.Run(() => HandleIncomingAsync(client, ct));
-            }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex) { _log.Warning(ex, "File stream accept error"); }
+            Interlocked.CompareExchange(ref _listener, null, listener);
+            listener.Stop();
         }
     }
 
-    private async Task HandleIncomingAsync(TcpClient client, CancellationToken ct)
+    private async Task ReceiveAsync(TcpClient client, CancellationToken stop)
     {
-        using var clientScope = client;
-        client.ReceiveBufferSize = 1 << 20;
-        string? dest = null;
-        FileStream? fs = null;
+        using var socket = client;
+        FileTransferService.Transfer? claimed = null;
         try
         {
-            using var header = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var network = client.GetStream();
+            using var header = CancellationTokenSource.CreateLinkedTokenSource(stop);
             header.CancelAfter(TimeSpan.FromSeconds(5));
-            await using var net = client.GetStream();
-            var magic = await FrameCodec.ReadFrameAsync(net, header.Token, Magic.Length, Magic.Length);
-            if (magic is null || !magic.AsSpan().SequenceEqual(Magic)) return;
-            var senderId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token, 1024, 1) ?? []);
-            var transferId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token, 1024, 1) ?? []);
+            var ct = header.Token;
+            var magic = await FrameCodec.ReadFrameAsync(network, ct, Magic.Length, Magic.Length);
+            if (!Magic.AsSpan().SequenceEqual(magic)) return;
+            var peerId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(network, ct, 1024, 1) ?? []);
+            var id = Encoding.ASCII.GetString(await FrameCodec.ReadFrameAsync(network, ct, 32, 32) ?? []);
+            if (!FileTransferPolicy.IsHex(id, 32) ||
+                node.AuthenticatedSessionFor(peerId) is not { SupportsVerifiedFiles: true } session ||
+                files.Find(session, id, sending: false) is not { } t ||
+                files.StreamGrant(t) is not { } grant) return;
 
-            var session = _node.AuthenticatedSessionFor(senderId);
-            var key = session?.FileStreamKey;
-            if (key is null) { _log.Warning("No key for stream sender {Id}", senderId); return; }
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, session!.Closed);
-            ct = lifetime.Token;
-            var pending = await WaitForOfferAsync(transferId, ct);
-            if (pending?.Session != session ||
-                !_pending.TryRemove(new KeyValuePair<string, Pending>(transferId, pending))) return;
-            var cipher = new SessionCipher(key);
+            var challenge = RandomNumberGenerator.GetBytes(32);
+            var context = Context(id, grant, challenge);
+            await network.WriteAsync(challenge, ct);
+            await VerifyAsync(network, Key(session, context, "Conduit/4 file sender proof"u8), ct);
+            if (!files.ClaimStream(t)) return;
+            claimed = t;
+            _handshakes.Release();
+            await network.WriteAsync(Key(session, context, "Conduit/4 file receiver proof"u8), t.Token);
 
-            dest = UniquePath(Path.Combine(_downloadFolder, pending.Name));
-            fs = File.Create(dest);
-            _log.Information("Receiving stream {Name} ({Size} bytes) → {Dest}", pending.Name, pending.Size, dest);
-
-            var progress = new TransferProgress { Id = transferId, Name = pending.Name, IsSending = false, Total = pending.Size };
-            long received = 0;
-            int lastPercent = -1;
-            while (true)
+            using var records = new Records(network, Key(session, context, "Conduit/4 file records"u8), t.Block);
+            long remaining = t.Size;
+            long sequence = 0;
+            while (remaining > 0)
             {
-                var frame = await FrameCodec.ReadFrameAsync(net, ct, BlockSize + SessionCipher.Overhead);
-                if (frame is null || frame.Length == 0) break; // clean close or end marker
-                byte[] plain = cipher.Decrypt(frame);
-                await fs.WriteAsync(plain, ct);
-                received += plain.Length;
-                progress.Transferred = received;
-                if (progress.Percent != lastPercent) { lastPercent = progress.Percent; Report(progress); }
+                var data = await records.ReadAsync((int)Math.Min(remaining, t.Block), 1, t.Token);
+                files.ReceiveBytes(t, sequence++, data.Span);
+                remaining -= data.Length;
             }
-            await fs.FlushAsync(ct);
-            ct.ThrowIfCancellationRequested();
-            fs.Dispose();
-            fs = null;
-
-            bool ok = pending.Size <= 0 || received == pending.Size;
-            _log.Information("Stream {Name} {Result} ({Recv}/{Size})", pending.Name, ok ? "complete" : "truncated", received, pending.Size);
-            Report(new TransferProgress
-            {
-                Id = transferId, Name = pending.Name, IsSending = false,
-                Transferred = received, Total = pending.Size, Done = true, Failed = !ok
-            });
-            if (ok) FileReceived?.Invoke(this, dest);
-            else TryDelete(dest);
+            var digest = await records.ReadAsync(Hash, Hash, t.Token);
+            if (await network.ReadAsync(new byte[1], t.Token) != 0)
+                throw new InvalidDataException("Unexpected data after file checksum");
+            files.VerifyAndSave(t, t.Size, digest.ToArray());
         }
         catch (Exception ex)
         {
-            _log.Error(ex, "File stream receive failed");
-            try { fs?.Dispose(); } catch { /* ignore */ }
-            if (dest is not null) TryDelete(dest);
+            if (claimed is not null) files.FailTransfer(claimed, ex);
+            else if (!stop.IsCancellationRequested) _log.Debug("File stream handshake rejected ({ErrorType})", ex.GetType().Name);
         }
-    }
-
-    /// <summary>Waits briefly for the matching file-offer to arrive over the session (it may race the stream).</summary>
-    private async Task<Pending?> WaitForOfferAsync(string transferId, CancellationToken ct)
-    {
-        for (int i = 0; i < 50; i++) // up to ~5s
+        finally
         {
-            if (_pending.TryGetValue(transferId, out var p)) return p;
-            try { await Task.Delay(100, ct); } catch { return null; }
+            if (claimed is null) _handshakes.Release();
+            else files.FinishWorker(claimed);
         }
-        return null;
     }
 
-    private void Report(TransferProgress p) => Progress?.Invoke(this, p);
+    internal static byte[] Context(string id, byte[] grant, byte[] challenge) =>
+        [.. Convert.FromHexString(id), .. grant, .. challenge];
 
-    private static void TryDelete(string path)
+    private static byte[] Key(PeerConnection session, byte[] context, ReadOnlySpan<byte> label) =>
+        session.DeriveVerifiedFileKey(label, context);
+
+    private static async Task VerifyAsync(Stream stream, byte[] expected, CancellationToken ct)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch { /* best effort */ }
+        var remote = new byte[expected.Length];
+        await stream.ReadExactlyAsync(remote, ct);
+        if (!CryptographicOperations.FixedTimeEquals(expected, remote))
+            throw new CryptographicException("Invalid file stream proof");
     }
 
-    private static string UniquePath(string path)
+    /// <summary>Uses a fresh AES-GCM key per handshake and monotonically increasing record nonces.</summary>
+    internal sealed class Records : IDisposable
     {
-        if (!File.Exists(path)) return path;
-        string dir = Path.GetDirectoryName(path)!;
-        string name = Path.GetFileNameWithoutExtension(path);
-        string ext = Path.GetExtension(path);
-        for (int i = 1; ; i++)
+        private readonly Stream _stream;
+        private readonly AesGcm _cipher;
+        private readonly byte[] _wire;
+        private readonly byte[] _plain;
+        private readonly byte[] _nonce = new byte[12];
+        private ulong _sequence;
+
+        internal Records(Stream stream, byte[] key, int block, bool sending = false)
         {
-            string candidate = Path.Combine(dir, $"{name} ({i}){ext}");
-            if (!File.Exists(candidate)) return candidate;
+            _stream = stream;
+            try { _cipher = new AesGcm(key, Tag); }
+            finally { CryptographicOperations.ZeroMemory(key); }
+            _wire = new byte[4 + block + Tag];
+            _plain = sending ? [] : new byte[block];
         }
-    }
 
-    public void Stop()
-    {
-        _cts?.Cancel();
-        try { _listener?.Stop(); } catch { /* ignore */ }
+        internal async Task WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+        {
+            BinaryPrimitives.WriteInt32BigEndian(_wire, data.Length);
+            NextNonce();
+            _cipher.Encrypt(_nonce, data.Span, _wire.AsSpan(4, data.Length),
+                _wire.AsSpan(4 + data.Length, Tag), _wire.AsSpan(0, 4));
+            await _stream.WriteAsync(_wire.AsMemory(0, 4 + data.Length + Tag), ct);
+        }
+
+        internal async Task<ReadOnlyMemory<byte>> ReadAsync(int max, int min, CancellationToken ct)
+        {
+            await _stream.ReadExactlyAsync(_wire.AsMemory(0, 4), ct);
+            int length = BinaryPrimitives.ReadInt32BigEndian(_wire);
+            if (length < min || length > max || length > _plain.Length)
+                throw new InvalidDataException("Invalid file record length");
+            await _stream.ReadExactlyAsync(_wire.AsMemory(4, length + Tag), ct);
+            NextNonce();
+            _cipher.Decrypt(_nonce, _wire.AsSpan(4, length), _wire.AsSpan(4 + length, Tag),
+                _plain.AsSpan(0, length), _wire.AsSpan(0, 4));
+            return _plain.AsMemory(0, length);
+        }
+
+        private void NextNonce()
+        {
+            if (_sequence > uint.MaxValue) throw new InvalidDataException("File record limit reached");
+            BinaryPrimitives.WriteUInt64BigEndian(_nonce.AsSpan(4), _sequence++);
+        }
+
+        public void Dispose() => _cipher.Dispose();
     }
 }
