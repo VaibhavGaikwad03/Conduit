@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using Conduit.Core.Logging;
+using Conduit.Core.Networking;
 using Microsoft.Win32;
 using Serilog;
 
@@ -26,6 +27,8 @@ public sealed class WebcamService : IDisposable
     private VideoStreamReceiver? _receiver;
     private uint _frameCounter;
     public bool IsRunning { get; private set; }
+    public VideoRequest? Request { get; private set; }
+    public event Action<VideoRequest>? Stopped;
 
     /// <summary>True once the DLL is registered under HKLM at the installed path.</summary>
     public bool IsInstalled()
@@ -103,7 +106,7 @@ public sealed class WebcamService : IDisposable
     }
 
     /// <summary>Registers (if needed) and starts the virtual camera. Returns false on failure.</summary>
-    public bool Start()
+    public bool Start(VideoRequest request)
     {
         lock (_gate)
         {
@@ -127,29 +130,42 @@ public sealed class WebcamService : IDisposable
                 return false;
             }
             _frameCounter = 0;
-            _receiver = new VideoStreamReceiver(OnEncodedFrame);
-            _receiver.Start();
-
+            var receiver = new VideoStreamReceiver(request, OnEncodedFrame, VideoStreamReceiver.Port);
+            receiver.Ended += () => System.Windows.Application.Current.Dispatcher.BeginInvoke(() =>
+            {
+                if (ReferenceEquals(_receiver, receiver)) Stop();
+            });
+            if (!receiver.Start())
+            {
+                ConduitCameraNative.ConduitFeedStop();
+                ConduitCameraNative.ConduitVCamStop();
+                return false;
+            }
+            _receiver = receiver;
+            Request = request;
             IsRunning = true;
             _log.Information("Virtual camera started");
             return true;
         }
     }
 
-    private void OnEncodedFrame(byte[] h264)
+    private void OnEncodedFrame(byte[] h264, int length)
     {
         // Assign a monotonic 30 fps timestamp; the decoder publishes the NV12 result.
         ulong ts = _frameCounter++ * 333333UL;
-        ConduitCameraNative.ConduitFeedFrame(h264, h264.Length, ts);
+        ConduitCameraNative.ConduitFeedFrame(h264, length, ts);
     }
 
     public void Stop()
     {
+        VideoRequest? ended;
         lock (_gate)
         {
             StopTestPattern();
             _receiver?.Stop();
             _receiver = null;
+            ended = Request;
+            Request = null;
             _writer.Dispose();
             if (IsRunning)
             {
@@ -159,6 +175,7 @@ public sealed class WebcamService : IDisposable
                 _log.Information("Virtual camera stopped");
             }
         }
+        if (ended is not null) Stopped?.Invoke(ended);
     }
 
     /// <summary>Feeds one decoded NV12 frame to the camera, opening the block on demand.</summary>

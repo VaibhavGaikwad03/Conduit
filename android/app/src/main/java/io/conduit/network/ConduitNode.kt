@@ -71,7 +71,7 @@ class ConduitNode(private val store: AppStore) {
     var onDevicesChanged: (() -> Unit)? = null
     var onPeerConnected: ((DeviceInfo) -> Unit)? = null
     var onPeerDisconnected: ((DeviceInfo) -> Unit)? = null
-    var onPacket: ((DeviceInfo, Packet) -> Unit)? = null
+    internal var onPacket: ((DeviceInfo, Packet, VideoSession?) -> Unit)? = null
     /** Present the user's confirmation prompt and respond with their decision. */
     // The UI shows a confirm/reject dialog, then calls the provided respond() with the decision.
     var onPairingRequest: ((PairingPrompt) -> Unit)? = null
@@ -226,6 +226,7 @@ class ConduitNode(private val store: AppStore) {
                 log.i("${peer.name} disconnected")
                 suppressReconnect.add(peer.deviceId)
                 if (!peers.remove(peer.deviceId, conn)) return
+                conn.revokeVideo()
                 onPeerDisconnected?.invoke(peer)
                 onDevicesChanged?.invoke()
                 conn.close()
@@ -237,6 +238,7 @@ class ConduitNode(private val store: AppStore) {
                         return
                     }
                     if (!peers.remove(peer.deviceId, conn)) return
+                    conn.revokeVideo()
                     suppressReconnect.add(peer.deviceId)
                     store.removePaired(peer.deviceId)
                     peer.isPaired = false
@@ -251,7 +253,7 @@ class ConduitNode(private val store: AppStore) {
                     log.w("Dropped ${packet.type} from an unauthenticated session")
                     return
                 }
-                onPacket?.invoke(peer, packet)
+                onPacket?.invoke(peer, packet, conn.video)
             }
         }
     }
@@ -433,6 +435,17 @@ class ConduitNode(private val store: AppStore) {
     /** The file-stream key for a live, authenticated session. */
     fun sessionKeyFor(deviceId: String): ByteArray? = peers[deviceId]?.fileStreamKey
 
+    internal fun createVideoRequest(deviceId: String, kind: VideoKind): VideoRequest? =
+        peers[deviceId]?.video?.create(kind)
+
+    internal fun sendVideo(request: VideoRequest, packet: Packet): Boolean {
+        val conn = peers[request.session.deviceId] ?: return false
+        if (conn.video !== request.session) return false
+        packet.body.put("streamId", request.streamId)
+        conn.send(packet)
+        return true
+    }
+
     /**
      * Drop the live session with a device and stop auto-reconnecting to it until the user
      * explicitly connects again (or the app restarts).
@@ -445,6 +458,7 @@ class ConduitNode(private val store: AppStore) {
             peers.remove(deviceId)?.also(::invalidatePairing)
         }
         if (conn != null) {
+            conn.revokeVideo()
             log.i("Disconnecting from $deviceId (manual)")
             known[deviceId]?.let { onPeerDisconnected?.invoke(it) }
             onDevicesChanged?.invoke()
@@ -462,6 +476,7 @@ class ConduitNode(private val store: AppStore) {
         val (conn, authenticated) = synchronized(pairingLock) {
             val session = peers.remove(deviceId)?.also(::invalidatePairing)
             val wasAuthenticated = session?.isAuthenticated == true
+            session?.revokeVideo()
             store.removePaired(deviceId)
             session to wasAuthenticated
         }

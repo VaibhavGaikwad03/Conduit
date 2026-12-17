@@ -6,6 +6,8 @@ import android.net.Uri
 import io.conduit.logging.ConduitLog
 import io.conduit.model.DeviceInfo
 import io.conduit.network.ConduitNode
+import io.conduit.network.VideoKind
+import io.conduit.network.VideoSession
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import io.conduit.runtime.BrowseEntryUi
@@ -44,7 +46,7 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
     private val cancelledSearches = ConcurrentHashMap.newKeySet<String>()
 
     fun start() {
-        node.onPacket = { peer, packet -> handle(peer, packet) }
+        node.onPacket = ::handle
         files.stream = fileStream
         fileStream.start()
         battery.start()
@@ -69,7 +71,7 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
         fileStream.stop()
     }
 
-    private fun handle(peer: DeviceInfo, packet: Packet) {
+    private fun handle(peer: DeviceInfo, packet: Packet, video: VideoSession?) {
         try {
             when (packet.type) {
                 PacketType.CLIPBOARD -> clipboard.setFromRemote(packet.getString("content") ?: "")
@@ -90,15 +92,19 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
                 PacketType.SMS_SEND -> sms.send(packet.getString("address") ?: "", packet.getString("body") ?: "")
                 PacketType.SMS_LIST -> sms.sendThreadList()
                 PacketType.WEBCAM_START -> peer.ipAddress?.let { ip ->
-                    webcam.start(ip, packet.getInt("port", 5463), packet.getString("facing") ?: "front")
+                    if (packet.body.opt("port") != 5463) return
+                    val request = video?.accept(VideoKind.WEBCAM, packet) ?: return
+                    webcam.start(request, ip, 5463, packet.getString("facing") ?: "front")
                 }
-                PacketType.WEBCAM_STOP -> webcam.stop()
-                PacketType.WEBCAM_SWITCH -> webcam.switchCamera(packet.getString("facing") ?: "front")
+                PacketType.WEBCAM_STOP -> webcam.stop(video, packet)
+                PacketType.WEBCAM_SWITCH -> webcam.switchCamera(video, packet, packet.getString("facing") ?: "front")
                 PacketType.SCREEN_START -> peer.ipAddress?.let { ip ->
-                    screen.prepare(ip, packet.getInt("port", 5464))
-                    ScreenCaptureActivity.promptForCapture(context) // asks the user for capture consent
+                    if (packet.body.opt("port") != 5464) return
+                    val request = video?.accept(VideoKind.SCREEN, packet) ?: return
+                    val prompt = screen.prepare(request, ip, 5464) ?: return
+                    ScreenCaptureActivity.promptForCapture(context, prompt)
                 }
-                PacketType.SCREEN_STOP -> screen.stop()
+                PacketType.SCREEN_STOP -> screen.stop(video, packet)
                 PacketType.INPUT -> handleInput(packet)
                 PacketType.FILE_SEARCH -> handleFileSearch(peer, packet)
                 PacketType.FILE_SEARCH_RESULT -> handleFileSearchResult(peer, packet)

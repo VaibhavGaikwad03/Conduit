@@ -28,6 +28,8 @@ public sealed class PeerConnection : IAsyncDisposable
     private volatile SessionCipher? _sendCipher;
     private SessionCipher? _receiveCipher;
     private byte[]? _fileStreamKey;
+    private readonly CancellationTokenSource _videoClosed = new();
+    private VideoSession? _video;
     private int _closed;
     internal byte[] PairingKey { get; private set; } = [];
     internal bool PairingStarted { get; set; } // guarded by the node's pairing lock
@@ -41,6 +43,8 @@ public sealed class PeerConnection : IAsyncDisposable
         _store.GetPaired(peer.DeviceId) is { } paired && paired.PublicKey == PeerPublicKey;
 
     internal byte[]? FileStreamKey => IsAuthenticated ? _fileStreamKey?.ToArray() : null;
+    internal VideoSession? Video => IsAuthenticated && !_videoClosed.IsCancellationRequested ? _video : null;
+    internal void RevokeVideo() => _videoClosed.Cancel();
     internal Task HandshakeFinished => _handshakeFinished.Task;
 
     private static ReadOnlySpan<byte> KeyConfirmation => "Conduit/3 key confirmation"u8;
@@ -167,6 +171,8 @@ public sealed class PeerConnection : IAsyncDisposable
             (sendCipher, receiveCipher) = isClient ? (clientCipher, serverCipher) : (serverCipher, clientCipher);
             fileStreamKey = CryptoService.DeriveSessionKey(sharedKey, "Conduit/3 file-stream"u8, transcriptHash);
             pairingKey = CryptoService.DeriveSessionKey(sharedKey, "Conduit/3 pairing"u8, transcriptHash);
+            _video = new VideoSession(CryptoService.DeriveSessionKey(sharedKey,
+                "Conduit/4 video"u8, transcriptHash), peerId, _videoClosed.Token);
         }
         finally { CryptographicOperations.ZeroMemory(sharedKey); }
 
@@ -264,7 +270,10 @@ public sealed class PeerConnection : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            RevokeVideo();
             _client.Dispose();
+        }
         return ValueTask.CompletedTask;
     }
 }

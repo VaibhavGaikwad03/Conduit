@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Conduit.Core.Logging;
+using Conduit.Core.Networking;
 using Serilog;
 
 namespace Conduit.App.Services;
@@ -18,22 +19,22 @@ public sealed class ScreenMirrorService : IDisposable
     private ScreenMirrorWindow? _window;
     // Held in a field so the GC can't collect the thunk while native code holds the pointer.
     private ConduitScreenNative.ScreenFrameCallback? _callback;
-    private byte[]? _frameBuf;
+    private byte[] _frameBuf = [];
+    private int _renderPending;
 
     public bool IsRunning { get; private set; }
 
     /// <summary>Raised when the user closes the mirror window, so the caller can tell the phone to stop.</summary>
-    public event EventHandler? Closed;
+    public event Action<VideoRequest>? Closed;
+    public VideoRequest? Request { get; private set; }
 
-    private string _deviceId = "";
-
-    /// <summary>Opens the window and starts decoding/receiving. Input is sent to <paramref name="deviceId"/>.</summary>
-    public bool Start(string deviceId)
+    /// <summary>Opens the window and starts decoding/receiving for the requesting session.</summary>
+    public bool Start(VideoRequest request)
     {
         lock (_gate)
         {
             if (IsRunning) return true;
-            _deviceId = deviceId;
+            var deviceId = request.Session.DeviceId;
 
             _callback = OnDecodedFrame;
             int hr = ConduitScreenNative.ConduitScreenFeedStart(_callback);
@@ -44,17 +45,28 @@ public sealed class ScreenMirrorService : IDisposable
                 return false;
             }
 
+            var receiver = new VideoStreamReceiver(request, OnEncodedFrame, VideoStreamReceiver.ScreenPort);
+            receiver.Ended += () => System.Windows.Application.Current.Dispatcher.BeginInvoke(() =>
+            {
+                if (ReferenceEquals(_receiver, receiver)) Stop();
+            });
+            if (!receiver.Start())
+            {
+                ConduitScreenNative.ConduitScreenFeedStop();
+                _callback = null;
+                return false;
+            }
             _window = new ScreenMirrorWindow();
             _window.Closed += (_, _) => StopInternal(fromUi: true);
             // Forward the window's input to the phone.
-            _window.Tapped += (x, y) => _ = App.Instance.Coordinator.SendInputTapAsync(_deviceId, x, y);
-            _window.Swiped += (x1, y1, x2, y2, ms) => _ = App.Instance.Coordinator.SendInputSwipeAsync(_deviceId, x1, y1, x2, y2, ms);
-            _window.KeyPressed += k => _ = App.Instance.Coordinator.SendInputKeyAsync(_deviceId, k);
-            _window.TextTyped += t => _ = App.Instance.Coordinator.SendInputTextAsync(_deviceId, t);
+            _window.Tapped += (x, y) => _ = App.Instance.Coordinator.SendInputTapAsync(deviceId, x, y);
+            _window.Swiped += (x1, y1, x2, y2, ms) => _ = App.Instance.Coordinator.SendInputSwipeAsync(deviceId, x1, y1, x2, y2, ms);
+            _window.KeyPressed += k => _ = App.Instance.Coordinator.SendInputKeyAsync(deviceId, k);
+            _window.TextTyped += t => _ = App.Instance.Coordinator.SendInputTextAsync(deviceId, t);
             _window.Show();
 
-            _receiver = new VideoStreamReceiver(OnEncodedFrame, VideoStreamReceiver.ScreenPort);
-            _receiver.Start();
+            _receiver = receiver;
+            Request = request;
 
             IsRunning = true;
             _log.Information("Screen mirror started");
@@ -62,28 +74,29 @@ public sealed class ScreenMirrorService : IDisposable
         }
     }
 
-    private void OnEncodedFrame(byte[] h264) =>
-        ConduitScreenNative.ConduitScreenFeedFrame(h264, h264.Length, 0);
+    private void OnEncodedFrame(byte[] h264, int length) =>
+        ConduitScreenNative.ConduitScreenFeedFrame(h264, length, 0);
 
     // Called by native code on the receive thread once per decoded frame.
     private void OnDecodedFrame(IntPtr bgra, int width, int height, int stride)
     {
         var win = _window;
-        if (win is null || !IsRunning) return;
+        if (win is null || !IsRunning || Interlocked.Exchange(ref _renderPending, 1) != 0) return;
 
         int size = stride * height;
-        if (_frameBuf is null || _frameBuf.Length != size) _frameBuf = new byte[size];
+        if (_frameBuf.Length != size) _frameBuf = new byte[size];
         Marshal.Copy(bgra, _frameBuf, 0, size);
         var buf = _frameBuf;
-        try
+        // Keep at most one UI update pending so decoder shutdown never waits on the UI thread.
+        _ = win.Dispatcher.InvokeAsync(() =>
         {
-            // Synchronous: WritePixels copies before we return, so reusing _frameBuf is safe.
-            win.Dispatcher.Invoke(() => win.UpdateFrame(buf, width, height, stride));
-        }
-        catch (Exception ex)
-        {
-            _log.Verbose(ex, "Dropped a frame during shutdown");
-        }
+            try
+            {
+                if (ReferenceEquals(win, _window) && Request?.Session.Closed.IsCancellationRequested == false)
+                    win.UpdateFrame(buf, width, height, stride);
+            }
+            finally { Volatile.Write(ref _renderPending, 0); }
+        });
     }
 
     public void Stop() => StopInternal(fromUi: false);
@@ -91,6 +104,7 @@ public sealed class ScreenMirrorService : IDisposable
     private void StopInternal(bool fromUi)
     {
         ScreenMirrorWindow? toClose = null;
+        VideoRequest? ended;
         lock (_gate)
         {
             if (!IsRunning) return;
@@ -100,7 +114,9 @@ public sealed class ScreenMirrorService : IDisposable
             _receiver = null;
             ConduitScreenNative.ConduitScreenFeedStop();
             _callback = null;
-            _frameBuf = null;
+            _frameBuf = [];
+            ended = Request;
+            Request = null;
 
             toClose = fromUi ? null : _window; // if the user closed it, it's already closing
             _window = null;
@@ -108,7 +124,7 @@ public sealed class ScreenMirrorService : IDisposable
         }
 
         toClose?.Dispatcher.Invoke(() => toClose.Close());
-        if (fromUi) Closed?.Invoke(this, EventArgs.Empty);
+        if (ended is not null) Closed?.Invoke(ended);
     }
 
     public void Dispose() => Stop();

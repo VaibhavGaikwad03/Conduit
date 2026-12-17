@@ -49,6 +49,9 @@ class PeerConnection(
     @Volatile private var sendCipher: SessionCipher? = null
     private var receiveCipher: SessionCipher? = null
     private var streamKey: ByteArray? = null
+    private var videoSession: VideoSession? = null
+    internal val video: VideoSession? get() = videoSession?.takeIf { isAuthenticated && !it.closed }
+    internal fun revokeVideo() { videoSession?.close() }
     internal lateinit var pairingKey: ByteArray
         private set
     internal var pairingStarted = false // guarded by the node's pairing lock
@@ -155,6 +158,8 @@ class PeerConnection(
             val server = SessionCipher(CryptoService.deriveSessionKey(sharedKey, "Conduit/3 server-to-client", transcriptHash))
             streamKey = CryptoService.deriveSessionKey(sharedKey, "Conduit/3 file-stream", transcriptHash)
             pairingKey = CryptoService.deriveSessionKey(sharedKey, "Conduit/3 pairing", transcriptHash)
+            videoSession = VideoSession(CryptoService.deriveSessionKey(sharedKey,
+                "Conduit/4 video", transcriptHash), peerId)
             if (isClient) client to server else server to client
         } finally {
             sharedKey.fill(0)
@@ -234,6 +239,7 @@ class PeerConnection(
 
     /** Send one final packet (best-effort), flush it, then close — used for a graceful disconnect. */
     fun closeWith(packet: Packet) {
+        revokeVideo()
         val c = sendCipher ?: return close()
         scope.launch {
             try {
@@ -251,6 +257,7 @@ class PeerConnection(
     }
 
     fun close() {
+        revokeVideo()
         sendQueue.close()
         scope.cancel()
         runCatching { socket.close() }

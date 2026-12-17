@@ -17,15 +17,18 @@ import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.WindowManager
 import io.conduit.logging.ConduitLog
+import io.conduit.network.VideoRequest
+import io.conduit.network.VideoSession
+import io.conduit.network.VideoTransport
+import io.conduit.protocol.Packet
 import io.conduit.service.ConduitService
-import java.io.DataOutputStream
-import java.net.Socket
+import java.util.UUID
 import kotlin.concurrent.thread
 
 /**
  * Mirrors the phone screen to the PC as H.264. MediaProjection renders the display straight into
  * the encoder's input Surface (via a VirtualDisplay — no manual pixel copy), the encoder's output
- * is sent length-prefixed over a dedicated TCP socket, and the PC decodes it into a window. Shares
+ * is encrypted over a dedicated TCP socket, and the PC decodes it into a window. Shares
  * the same wire format as the webcam feature; the PC just displays it instead of exposing a camera.
  */
 class ScreenStreamer(private val context: Context) {
@@ -37,46 +40,44 @@ class ScreenStreamer(private val context: Context) {
         const val MAX_DIM = 1280 // cap the long edge to keep latency/bitrate sane
     }
 
-    @Volatile private var running = false
-    private var host: String? = null
-    private var port: Int = 0
+    private data class Pending(val request: VideoRequest, val host: String, val port: Int, val prompt: String)
+    private var pending: Pending? = null
+    @Volatile private var active: VideoRequest? = null
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
-    private var socket: Socket? = null
-    private var out: DataOutputStream? = null
+    private var transport: VideoTransport? = null
     private var handlerThread: HandlerThread? = null
     private var handler: Handler? = null
 
-    val isRunning get() = running
-
-    /** Remember where to stream; the consent dialog supplies the projection token next. */
-    fun prepare(host: String, port: Int) {
-        this.host = host
-        this.port = port
+    @Synchronized
+    internal fun prepare(request: VideoRequest, host: String, port: Int): String? {
+        if (active != null || pending?.request?.active == true || !request.active) return null
+        return UUID.randomUUID().toString().also { pending = Pending(request, host, port, it) }
     }
+
+    @Synchronized
+    fun isPending(prompt: String) = pending?.let { it.prompt == prompt && it.request.active } == true
 
     /** Handles the result of the system screen-capture consent dialog. */
-    fun onPermissionResult(resultCode: Int, data: Intent?) {
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            log.w("Screen capture consent denied")
-            return
-        }
-        val h = host
-        if (h == null) {
-            log.w("No target host prepared for screen mirror")
-            return
-        }
+    fun onPermissionResult(prompt: String, resultCode: Int, data: Intent?) {
         // This runs on the main thread (the consent activity's result callback), but start() opens
         // a TCP socket — do it off the main thread to avoid NetworkOnMainThreadException.
-        thread(name = "screen-start") { start(h, port, resultCode, data) }
+        thread(name = "screen-start") { start(prompt, resultCode, data) }
     }
 
-    private fun start(host: String, port: Int, resultCode: Int, data: Intent) {
-        if (running) return
+    @Synchronized
+    private fun start(prompt: String, resultCode: Int, data: Intent?) {
+        val target = pending?.takeIf { it.prompt == prompt } ?: return
+        pending = null
+        if (resultCode != Activity.RESULT_OK || data == null || !target.request.active || active != null) return
+        val owner = target.request
+        active = owner
         try {
+            val stream = VideoTransport.connect(target.host, target.port, owner)
+            transport = stream
             // Android 14+ requires the mediaProjection FGS type to be active before the projection
             // is granted, so promote the service first (dropped again in stop()).
             ConduitService.instance?.setMediaProjectionActive(true)
@@ -90,13 +91,10 @@ class ScreenStreamer(private val context: Context) {
             handler = Handler(handlerThread!!.looper)
             // Registering a callback is mandatory on Android 14+ before createVirtualDisplay.
             proj.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() { stop() }
+                override fun onStop() { stop(owner) }
             }, handler)
 
             val (w, h, dpi) = screenSize()
-
-            socket = Socket(host, port).apply { tcpNoDelay = true }
-            out = DataOutputStream(socket!!.getOutputStream())
 
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { codec ->
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
@@ -119,9 +117,9 @@ class ScreenStreamer(private val context: Context) {
                 inputSurface, null, handler,
             )
 
-            running = true
-            thread(name = "screen-drain") { drainLoop() }
-            log.i("Screen mirroring to $host:$port at ${w}x$h")
+            val codec = encoder!!
+            thread(name = "screen-drain") { drainLoop(owner, stream, codec) }
+            log.i("Screen mirroring at ${w}x$h")
         } catch (e: Exception) {
             log.e(e, "Failed to start screen mirror")
             stop()
@@ -160,53 +158,52 @@ class ScreenStreamer(private val context: Context) {
         return Triple((w / 16) * 16, (h / 16) * 16, dpi)
     }
 
-    private fun drainLoop() {
-        val codec = encoder ?: return
+    private fun drainLoop(owner: VideoRequest, stream: VideoTransport, codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         try {
-            while (running) {
+            while (active === owner && !owner.session.closed) {
                 val index = codec.dequeueOutputBuffer(info, 10_000)
                 if (index >= 0) {
                     val buffer = codec.getOutputBuffer(index)
                     if (buffer != null && info.size > 0) {
                         buffer.position(info.offset)
                         buffer.limit(info.offset + info.size)
-                        val frame = ByteArray(info.size)
-                        buffer.get(frame)
-                        sendFrame(frame)
+                        stream.writeFrame(buffer)
                     }
                     codec.releaseOutputBuffer(index, false)
                 }
             }
         } catch (e: Exception) {
-            if (running) log.w(e, "Encoder drain ended")
+            if (active === owner && !owner.session.closed) log.w(e, "Encoder drain ended")
+        } finally {
+            stop(owner)
         }
     }
 
     @Synchronized
-    private fun sendFrame(frame: ByteArray) {
-        val stream = out ?: return
-        try {
-            stream.writeInt(frame.size) // 4-byte big-endian length prefix
-            stream.write(frame)
-            stream.flush()
-        } catch (e: Exception) {
-            log.w(e, "Screen socket write failed; stopping")
-            running = false
-        }
+    internal fun stop(video: VideoSession?, packet: Packet) {
+        if (pending?.request?.matches(video, packet) == true) pending = null
+        if (active?.matches(video, packet) == true) stop()
     }
 
+    @Synchronized
+    private fun stop(owner: VideoRequest) {
+        if (active === owner) stop()
+    }
+
+    @Synchronized
     fun stop() {
-        if (!running && projection == null) return
-        running = false
+        pending = null
+        if (active == null) return
+        active = null
+        try { transport?.close() } catch (e: java.io.IOException) { log.v(e, "Closing screen video") }
         try { virtualDisplay?.release() } catch (_: Exception) {}
         try { encoder?.stop(); encoder?.release() } catch (_: Exception) {}
         try { inputSurface?.release() } catch (_: Exception) {}
         try { projection?.stop() } catch (_: Exception) {}
-        try { out?.close(); socket?.close() } catch (_: Exception) {}
         handlerThread?.quitSafely()
         virtualDisplay = null; encoder = null; inputSurface = null; projection = null
-        out = null; socket = null; handlerThread = null; handler = null
+        transport = null; handlerThread = null; handler = null
         ConduitService.instance?.setMediaProjectionActive(false)
         log.i("Screen mirroring stopped")
     }

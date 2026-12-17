@@ -32,5 +32,5 @@ object Ports {
     const val WEBCAM = 5463
     const val SCREEN = 5464
     const val FILE_STREAM = 5465 // raw, encrypted bulk file transfer (fast path for big files)
-    const val PROTOCOL_VERSION = 3
+    const val PROTOCOL_VERSION = 4
 }

@@ -22,14 +22,16 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
 import io.conduit.logging.ConduitLog
+import io.conduit.network.VideoKind
+import io.conduit.network.VideoRequest
+import io.conduit.network.VideoTransport
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import io.conduit.runtime.ConduitRuntime
 import org.json.JSONObject
-import java.io.DataInputStream
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
-import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -71,8 +73,9 @@ class DesktopMirrorActivity : Activity() {
     private val surfaceLatch = CountDownLatch(1)
     @Volatile private var running = false
 
-    private var serverSocket: ServerSocket? = null
-    private var socket: Socket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var stream: VideoTransport? = null
+    @Volatile private var request: VideoRequest? = null
     private var codec: MediaCodec? = null
     private var receiver: Thread? = null
 
@@ -81,7 +84,10 @@ class DesktopMirrorActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         deviceId = intent.getStringExtra(EXTRA_DEVICE_ID)
-        if (deviceId == null) { finish(); return }
+        val id = deviceId
+        val video = id?.let { ConduitRuntime.node?.createVideoRequest(it, VideoKind.DESKTOP) }
+        if (video == null) { finish(); return }
+        request = video
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -91,7 +97,7 @@ class DesktopMirrorActivity : Activity() {
         setContentView(root)
 
         running = true
-        startReceiver()
+        startReceiver(video)
     }
 
     private fun buildUi() {
@@ -172,11 +178,9 @@ class DesktopMirrorActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         running = false
-        stopDesktop()
+        request?.let { ConduitRuntime.node?.sendVideo(it, Packet.create(PacketType.DESKTOP_STOP)) }
         try { serverSocket?.close() } catch (_: Exception) {}
-        try { socket?.close() } catch (_: Exception) {}
-        try { codec?.stop() } catch (_: Exception) {}
-        try { codec?.release() } catch (_: Exception) {}
+        try { stream?.close() } catch (_: IOException) {}
         receiver?.interrupt()
     }
 
@@ -193,79 +197,75 @@ class DesktopMirrorActivity : Activity() {
 
     // ---- receive + decode ---------------------------------------------------
 
-    private fun startReceiver() {
+    private fun startReceiver(request: VideoRequest) {
         receiver = thread(name = "desktop-recv") {
             try {
                 val server = ServerSocket()
+                serverSocket = server
                 server.reuseAddress = true
                 server.bind(InetSocketAddress(PORT))
-                server.soTimeout = 10_000
-                serverSocket = server
 
                 // Now that we're listening, ask the PC to connect and stream.
-                startDesktop()
+                if (!running || !request.active || ConduitRuntime.node?.sendVideo(request,
+                    Packet.create(PacketType.DESKTOP_START) { put("port", PORT) }) != true) return@thread
 
-                val sock = server.accept().apply { tcpNoDelay = true }
-                socket = sock
-                val input = DataInputStream(sock.getInputStream())
-
-                if (!surfaceLatch.await(5, TimeUnit.SECONDS)) {
-                    log.w("Surface never became ready")
-                    finishWithToast("Couldn't start the viewer")
-                    return@thread
+                VideoTransport.accept(server, request).use { video ->
+                    stream = video
+                    if (!running || !surfaceLatch.await(5, TimeUnit.SECONDS)) return@thread
+                    decodeLoop(video)
                 }
-                decodeLoop(input)
             } catch (e: java.net.SocketTimeoutException) {
                 log.w("PC never connected for desktop mirror")
                 finishWithToast("PC didn't start sharing its screen")
             } catch (e: Exception) {
                 if (running) log.e(e, "Desktop receive failed")
             } finally {
+                try { serverSocket?.close() } catch (_: IOException) {}
+                runCatching { codec?.stop() }.onFailure { log.v(it, "Stopping desktop decoder") }
+                runCatching { codec?.release() }.onFailure { log.v(it, "Releasing desktop decoder") }
                 if (running) ui.post { finish() }
             }
         }
     }
 
-    private fun decodeLoop(input: DataInputStream) {
+    private fun decodeLoop(video: VideoTransport) {
         val info = MediaCodec.BufferInfo()
         var configured = false
         var ptsUs = 0L
 
-        while (running) {
-            val len = input.readInt()
-            if (len <= 0) continue
-            val au = ByteArray(len)
-            input.readFully(au)
-
+        while (running) video.readFrame { au, length ->
+            if (!running) return@readFrame
             if (!configured) {
                 // The first access unit is an IDR carrying SPS/PPS; hand those to the codec as
                 // codec-specific data, then feed the rest as the first frame.
-                val (csd, frame) = splitCsd(au)
+                val (csd, frame) = splitCsd(au, length)
                 val format = MediaFormat.createVideoFormat(MIME, 1920, 1080)
                 if (csd != null) format.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-                codec = MediaCodec.createDecoderByType(MIME).apply {
+                val decoder = MediaCodec.createDecoderByType(MIME)
+                codec = decoder
+                decoder.apply {
                     configure(format, surface, null, 0)
                     start()
                 }
                 configured = true
-                feed(frame, ptsUs); ptsUs += 33_333
-                drain(info)
-                continue
+                feed(frame, frame.size, ptsUs)
+            } else {
+                feed(au, length, ptsUs)
             }
-
-            feed(au, ptsUs); ptsUs += 33_333
+            ptsUs += 33_333
             drain(info)
         }
     }
 
-    private fun feed(au: ByteArray, ptsUs: Long) {
+    private fun feed(au: ByteArray, length: Int, ptsUs: Long) {
         val c = codec ?: return
         val index = c.dequeueInputBuffer(10_000)
         if (index >= 0) {
             val buf = c.getInputBuffer(index) ?: return
             buf.clear()
-            buf.put(au)
-            c.queueInputBuffer(index, 0, au.size, ptsUs, 0)
+            if (length > buf.remaining()) throw IOException("Video access unit exceeds decoder capacity")
+            buf.put(au, 0, length)
+            c.queueInputBuffer(index, 0, length, ptsUs, 0)
         }
     }
 
@@ -298,41 +298,37 @@ class DesktopMirrorActivity : Activity() {
     }
 
     /** Split an access unit into (SPS/PPS as csd, everything else). csd is null if no SPS is present. */
-    private fun splitCsd(au: ByteArray): Pair<ByteArray?, ByteArray> {
-        val starts = startCodes(au)
-        if (starts.isEmpty()) return null to au
-        val csd = ByteArray(au.size)
+    private fun splitCsd(au: ByteArray, length: Int): Pair<ByteArray?, ByteArray> {
+        var begin = nextStartCode(au, 0, length)
+        if (begin == length) return null to au.copyOf(length)
+        val csd = ByteArray(length)
         var csdLen = 0
-        val frame = ByteArray(au.size)
+        val frame = ByteArray(length)
         var frameLen = 0
-        for (i in starts.indices) {
-            val begin = starts[i].first
-            val end = if (i + 1 < starts.size) starts[i + 1].first else au.size
-            val nalType = au[starts[i].second].toInt() and 0x1F
+        while (begin < length) {
+            val header = begin + if (au[begin + 2] == 1.toByte()) 3 else 4
+            val end = nextStartCode(au, header + 1, length)
+            val nalType = au[header].toInt() and 0x1F
             if (nalType == 7 || nalType == 8) { // SPS / PPS
                 System.arraycopy(au, begin, csd, csdLen, end - begin); csdLen += end - begin
             } else {
                 System.arraycopy(au, begin, frame, frameLen, end - begin); frameLen += end - begin
             }
+            begin = end
         }
         val csdOut = if (csdLen == 0) null else csd.copyOf(csdLen)
-        val frameOut = if (frameLen == 0) au else frame.copyOf(frameLen)
+        val frameOut = if (frameLen == 0) au.copyOf(length) else frame.copyOf(frameLen)
         return csdOut to frameOut
     }
 
-    /** Returns (startCodeOffset, nalHeaderOffset) for each Annex-B start code in the buffer. */
-    private fun startCodes(d: ByteArray): List<Pair<Int, Int>> {
-        val out = ArrayList<Pair<Int, Int>>()
-        var i = 0
-        while (i + 3 < d.size) {
-            if (d[i] == 0.toByte() && d[i + 1] == 0.toByte() && d[i + 2] == 1.toByte()) {
-                out.add(i to i + 3); i += 3
-            } else if (d[i] == 0.toByte() && d[i + 1] == 0.toByte() &&
-                d[i + 2] == 0.toByte() && d[i + 3] == 1.toByte()) {
-                out.add(i to i + 4); i += 4
-            } else i++
+    /** Returns the next Annex-B start code with a NAL header inside the access unit. */
+    private fun nextStartCode(data: ByteArray, from: Int, length: Int): Int {
+        for (i in from until length - 3) {
+            if (data[i] != 0.toByte() || data[i + 1] != 0.toByte()) continue
+            if (data[i + 2] == 1.toByte() ||
+                (i + 4 < length && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte())) return i
         }
-        return out
+        return length
     }
 
     // ---- touch -> pc-input --------------------------------------------------
@@ -506,16 +502,6 @@ class DesktopMirrorActivity : Activity() {
     private fun pc(build: JSONObject.() -> Unit) {
         val id = deviceId ?: return
         ConduitRuntime.node?.sendTo(id, Packet.create(PacketType.PC_INPUT, build))
-    }
-
-    private fun startDesktop() {
-        val id = deviceId ?: return
-        ConduitRuntime.node?.sendTo(id, Packet.create(PacketType.DESKTOP_START) { put("port", PORT) })
-    }
-
-    private fun stopDesktop() {
-        val id = deviceId ?: return
-        ConduitRuntime.node?.sendTo(id, Packet.create(PacketType.DESKTOP_STOP))
     }
 
     private fun finishWithToast(msg: String) {

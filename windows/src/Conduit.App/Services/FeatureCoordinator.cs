@@ -108,16 +108,16 @@ public sealed class FeatureCoordinator
 
                 case PacketType.DesktopStart:
                 {
-                    var host = _node.IpFor(e.Peer.DeviceId);
+                    var host = e.Peer.IpAddress;
                     if (host is null) { _log.Warning("desktop-start: no known IP for peer"); break; }
-                    int port = packet.GetInt("port", DesktopShareService.DefaultPort);
-                    _desktop.Stop();               // one capturer at a time; replace any prior share
-                    _desktop.Start(host, port);
+                    if (packet.GetLong("port") == DesktopShareService.DefaultPort &&
+                        e.Video?.Accept(VideoKind.Desktop, packet) is { } request)
+                        _desktop.Start(host, DesktopShareService.DefaultPort, request);
                     break;
                 }
 
                 case PacketType.DesktopStop:
-                    _desktop.Stop();
+                    _desktop.Stop(e.Video, packet);
                     break;
 
                 case PacketType.FileOffer:
@@ -253,26 +253,29 @@ public sealed class FeatureCoordinator
     }
 
     /// <summary>Tells the phone to start streaming its camera (front/back) to this PC's video port.</summary>
-    public Task SendWebcamStartAsync(string deviceId, int port, string facing = "front") =>
-        _node.SendToAsync(deviceId, Packet.Create(PacketType.WebcamStart, b =>
+    public VideoRequest? CreateVideoRequest(string deviceId, VideoKind kind) =>
+        _node.CreateVideoRequest(deviceId, kind);
+
+    public Task<bool> SendWebcamStartAsync(VideoRequest request, string facing = "front") =>
+        _node.SendVideoAsync(request, Packet.Create(PacketType.WebcamStart, b =>
         {
-            b["port"] = port;
+            b["port"] = VideoStreamReceiver.Port;
             b["facing"] = facing;
         }));
 
-    public Task SendWebcamStopAsync(string deviceId) =>
-        _node.SendToAsync(deviceId, Packet.Create(PacketType.WebcamStop));
+    public Task SendWebcamStopAsync(VideoRequest request) =>
+        _node.SendVideoAsync(request, Packet.Create(PacketType.WebcamStop));
 
     /// <summary>Flips the phone between its front and back camera while it is already streaming.</summary>
-    public Task SendWebcamSwitchAsync(string deviceId, string facing) =>
-        _node.SendToAsync(deviceId, Packet.Create(PacketType.WebcamSwitch, b => b["facing"] = facing));
+    public Task SendWebcamSwitchAsync(VideoRequest request, string facing) =>
+        _node.SendVideoAsync(request, Packet.Create(PacketType.WebcamSwitch, b => b["facing"] = facing));
 
     /// <summary>Tells the phone to mirror its screen to this PC's screen-mirror port.</summary>
-    public Task SendScreenStartAsync(string deviceId, int port) =>
-        _node.SendToAsync(deviceId, Packet.Create(PacketType.ScreenStart, b => b["port"] = port));
+    public Task<bool> SendScreenStartAsync(VideoRequest request) =>
+        _node.SendVideoAsync(request, Packet.Create(PacketType.ScreenStart, b => b["port"] = VideoStreamReceiver.ScreenPort));
 
-    public Task SendScreenStopAsync(string deviceId) =>
-        _node.SendToAsync(deviceId, Packet.Create(PacketType.ScreenStop));
+    public Task SendScreenStopAsync(VideoRequest request) =>
+        _node.SendVideoAsync(request, Packet.Create(PacketType.ScreenStop));
 
     /// <summary>Remote-control the phone while mirroring: tap at a normalized (0..1) point.</summary>
     public Task SendInputTapAsync(string deviceId, double x, double y) =>

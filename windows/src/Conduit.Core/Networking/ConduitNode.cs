@@ -10,10 +10,11 @@ using Serilog;
 
 namespace Conduit.Core.Networking;
 
-public sealed class PacketEventArgs(DeviceInfo peer, Packet packet) : EventArgs
+public sealed class PacketEventArgs(DeviceInfo peer, Packet packet, VideoSession? video) : EventArgs
 {
     public DeviceInfo Peer { get; } = peer;
     public Packet Packet { get; } = packet;
+    public VideoSession? Video { get; } = video;
 }
 
 public sealed class PairingRequestEventArgs(DeviceInfo peer, string code, Action<bool> respond,
@@ -303,7 +304,7 @@ public sealed class ConduitNode : IAsyncDisposable
                     _log.Warning("Dropped {Type} from an unauthenticated session", packet.Type);
                     return;
                 }
-                PacketReceived?.Invoke(this, new PacketEventArgs(peer, packet));
+                PacketReceived?.Invoke(this, new PacketEventArgs(peer, packet, conn.Video));
                 return;
         }
     }
@@ -552,6 +553,27 @@ public sealed class ConduitNode : IAsyncDisposable
     public byte[]? SessionKeyFor(string deviceId) =>
         _peers.TryGetValue(deviceId, out var conn) ? conn.FileStreamKey : null;
 
+    public VideoRequest? CreateVideoRequest(string deviceId, VideoKind kind) =>
+        _peers.TryGetValue(deviceId, out var conn) ? conn.Video?.Create(kind) : null;
+
+    public async Task<bool> SendVideoAsync(VideoRequest request, Packet packet)
+    {
+        if (!_peers.TryGetValue(request.Session.DeviceId, out var conn) ||
+            !ReferenceEquals(conn.Video, request.Session))
+            return false;
+        packet.Body["streamId"] = request.StreamId;
+        try
+        {
+            await conn.SendAsync(packet, request.Session.Closed).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "Video control send failed");
+            return false;
+        }
+    }
+
     /// <summary>
     /// Drop the live session with a device and stop auto-reconnecting to it until the user
     /// explicitly connects again (or the app restarts).
@@ -561,6 +583,7 @@ public sealed class ConduitNode : IAsyncDisposable
         _suppressReconnect[deviceId] = 1;
         if (_peers.TryGetValue(deviceId, out var conn))
         {
+            conn.RevokeVideo();
             InvalidatePairing(conn);
             _log.Information("Disconnecting from {Id} (manual)", deviceId);
             // Tell the peer so it also stops auto-reconnecting, then close.
@@ -581,6 +604,7 @@ public sealed class ConduitNode : IAsyncDisposable
         // reconnect/re-pair, leaving the two sides in a mismatched paired/unpaired limbo.
         if (_peers.TryGetValue(deviceId, out var conn) && conn.IsAuthenticated)
         {
+            conn.RevokeVideo();
             try { await conn.SendAsync(Packet.Create(PacketType.Unpair)).ConfigureAwait(false); }
             catch (Exception ex) { _log.Debug(ex, "Could not send unpair notice to {Id}", deviceId); }
         }

@@ -105,14 +105,11 @@ class ConduitService : Service() {
     }
 
     /** Called by ScreenCaptureActivity once the user answers the screen-capture consent dialog. */
-    fun onScreenCaptureResult(resultCode: Int, data: Intent?) {
-        hub.screen.onPermissionResult(resultCode, data)
+    fun onScreenCaptureResult(prompt: String, resultCode: Int, data: Intent?) {
+        hub.screen.onPermissionResult(prompt, resultCode, data)
     }
 
-    /** Remembers where to stream the screen; the consent activity supplies the projection next. */
-    fun prepareScreenMirror(host: String, port: Int) {
-        hub.screen.prepare(host, port)
-    }
+    fun isScreenCapturePending(prompt: String) = hub.screen.isPending(prompt)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 

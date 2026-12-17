@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import io.conduit.logging.ConduitLog
@@ -25,6 +26,12 @@ class ScreenCaptureActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prompt = intent.data?.lastPathSegment
+        if (prompt == null || ConduitService.instance?.isScreenCapturePending(prompt) != true) {
+            finish()
+            return
+        }
+        if (savedInstanceState != null) return
         // Clear the prompt notification now that we're up.
         getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
 
@@ -33,7 +40,7 @@ class ScreenCaptureActivity : Activity() {
             startActivityForResult(mpm.createScreenCaptureIntent(), REQUEST_CODE)
         } catch (e: Exception) {
             log.e(e, "Could not launch screen-capture consent")
-            ConduitService.instance?.onScreenCaptureResult(RESULT_CANCELED, null)
+            ConduitService.instance?.onScreenCaptureResult(prompt, RESULT_CANCELED, null)
             finish()
         }
     }
@@ -41,8 +48,9 @@ class ScreenCaptureActivity : Activity() {
     @Deprecated("startActivityForResult result callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_CODE) {
-            ConduitService.instance?.onScreenCaptureResult(resultCode, data)
+        val prompt = intent.data?.lastPathSegment
+        if (requestCode == REQUEST_CODE && prompt != null) {
+            ConduitService.instance?.onScreenCaptureResult(prompt, resultCode, data)
         }
         finish()
     }
@@ -57,7 +65,7 @@ class ScreenCaptureActivity : Activity() {
          * notification (reliable from the background, unlike a bare activity start) and also tries
          * a direct launch, which succeeds instantly when the app happens to be in the foreground.
          */
-        fun promptForCapture(context: Context) {
+        fun promptForCapture(context: Context, prompt: String) {
             val nm = context.getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 nm.createNotificationChannel(
@@ -67,6 +75,7 @@ class ScreenCaptureActivity : Activity() {
                 )
             }
             val intent = Intent(context, ScreenCaptureActivity::class.java)
+                .setData(Uri.Builder().scheme("conduit-screen").authority("capture").appendPath(prompt).build())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val pending = PendingIntent.getActivity(
                 context, 0, intent,

@@ -305,36 +305,43 @@ public partial class MainWindow : Window
 
         if (!webcam.IsRunning)
         {
+            if (_coordinator.CreateVideoRequest(d.DeviceId, VideoKind.Webcam) is not { } request) return;
             // Starts (and, first time, installs+registers) the virtual camera — may prompt for UAC.
-            if (!webcam.Start())
+            if (!webcam.Start(request))
             {
                 MessageBox.Show(
                     "Couldn't start the virtual camera. The one-time setup needs administrator approval.",
                     "Conduit");
                 return;
             }
+            webcam.Stopped -= OnWebcamStopped;
+            webcam.Stopped += OnWebcamStopped;
             _webcamFacing = "front"; // the phone opens the front camera by default
-            await _coordinator.SendWebcamStartAsync(d.DeviceId, VideoStreamReceiver.Port, _webcamFacing);
             WebcamLabel.Text = "Stop webcam";
             UpdateSwitchCameraButton(running: true);
+            if (!await _coordinator.SendWebcamStartAsync(request, _webcamFacing) &&
+                ReferenceEquals(webcam.Request, request)) webcam.Stop();
         }
         else
         {
-            await _coordinator.SendWebcamStopAsync(d.DeviceId);
             webcam.Stop();
-            WebcamLabel.Text = "Use phone as webcam";
-            UpdateSwitchCameraButton(running: false);
         }
     }
 
     private async void OnSwitchCamera(object sender, RoutedEventArgs e)
     {
-        if (TargetDevice() is not { } d) return;
-        if (!App.Instance.Webcam.IsRunning) return;
+        if (App.Instance.Webcam.Request is not { } request) return;
 
         _webcamFacing = _webcamFacing == "front" ? "back" : "front";
-        await _coordinator.SendWebcamSwitchAsync(d.DeviceId, _webcamFacing);
-        UpdateSwitchCameraButton(running: true);
+        await _coordinator.SendWebcamSwitchAsync(request, _webcamFacing);
+        UpdateSwitchCameraButton(running: ReferenceEquals(App.Instance.Webcam.Request, request));
+    }
+
+    private void OnWebcamStopped(VideoRequest request)
+    {
+        WebcamLabel.Text = "Use phone as webcam";
+        UpdateSwitchCameraButton(running: false);
+        _ = _coordinator.SendWebcamStopAsync(request);
     }
 
     // Shows the switch button only while streaming, and labels it with the camera it will switch *to*.
@@ -354,8 +361,9 @@ public partial class MainWindow : Window
 
         if (!screen.IsRunning)
         {
+            if (_coordinator.CreateVideoRequest(d.DeviceId, VideoKind.Screen) is not { } request) return;
             // Opens the (initially "waiting") window and starts the decoder + receiver.
-            if (!screen.Start(d.DeviceId))
+            if (!screen.Start(request))
             {
                 MessageBox.Show("Couldn't start the screen mirror decoder.", "Conduit");
                 return;
@@ -363,14 +371,13 @@ public partial class MainWindow : Window
             // Reset the button when the user closes the mirror window.
             screen.Closed -= OnScreenClosed;
             screen.Closed += OnScreenClosed;
-            await _coordinator.SendScreenStartAsync(d.DeviceId, VideoStreamReceiver.ScreenPort);
             ScreenLabel.Text = "Stop mirroring";
+            if (!await _coordinator.SendScreenStartAsync(request) &&
+                ReferenceEquals(screen.Request, request)) screen.Stop();
         }
         else
         {
-            await _coordinator.SendScreenStopAsync(d.DeviceId);
             screen.Stop();
-            ScreenLabel.Text = "Mirror phone screen";
         }
     }
 
@@ -384,13 +391,13 @@ public partial class MainWindow : Window
             _notifications.Remove(n.Key);
     }
 
-    private void OnScreenClosed(object? sender, EventArgs e)
+    private void OnScreenClosed(VideoRequest request)
     {
         // The user closed the mirror window — tell the phone to stop and reset the button.
         Dispatcher.Invoke(() =>
         {
             ScreenLabel.Text = "Mirror phone screen";
-            if (TargetDevice() is { } d) _ = _coordinator.SendScreenStopAsync(d.DeviceId);
+            _ = _coordinator.SendScreenStopAsync(request);
         });
     }
 }

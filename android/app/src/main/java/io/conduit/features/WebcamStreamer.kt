@@ -17,15 +17,17 @@ import android.util.Range
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import io.conduit.logging.ConduitLog
+import io.conduit.network.VideoRequest
+import io.conduit.network.VideoSession
+import io.conduit.network.VideoTransport
+import io.conduit.protocol.Packet
 import io.conduit.service.ConduitService
-import java.io.DataOutputStream
-import java.net.Socket
 import kotlin.concurrent.thread
 
 /**
  * Streams the phone's camera to the PC as H.264 so it can appear there as a webcam.
  * The camera renders straight into the encoder's input Surface (no manual YUV copy),
- * the encoder's H.264 output is sent length-prefixed over a dedicated TCP socket, and
+ * the encoder's H.264 output is encrypted over a dedicated TCP socket, and
  * the PC decodes it into its virtual camera. Uses Camera2 directly so it can run from
  * the foreground service without a UI LifecycleOwner.
  */
@@ -44,8 +46,8 @@ class WebcamStreamer(private val context: Context) {
     private var inputSurface: Surface? = null
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
-    private var socket: Socket? = null
-    private var out: DataOutputStream? = null
+    @Volatile private var request: VideoRequest? = null
+    private var transport: VideoTransport? = null
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var fpsRange: Range<Int>? = null
@@ -55,8 +57,9 @@ class WebcamStreamer(private val context: Context) {
 
     val isRunning get() = running
 
-    fun start(host: String, port: Int, facing: String = "front") {
-        if (running) return
+    @Synchronized
+    internal fun start(request: VideoRequest, host: String, port: Int, facing: String) {
+        if (this.request != null || !request.active) return
         lensFacing = facingFromString(facing)
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED) {
@@ -64,12 +67,12 @@ class WebcamStreamer(private val context: Context) {
             return
         }
         try {
+            this.request = request
+            val stream = VideoTransport.connect(host, port, request)
+            transport = stream
             // Android 14+ blocks camera access from a plain dataSync foreground service, so add the
             // camera type to the running service before opening the camera (removed again in stop()).
             ConduitService.instance?.setCameraActive(true)
-
-            socket = Socket(host, port).apply { tcpNoDelay = true }
-            out = DataOutputStream(socket!!.getOutputStream())
 
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { codec ->
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, WIDTH, HEIGHT).apply {
@@ -94,7 +97,8 @@ class WebcamStreamer(private val context: Context) {
             }
 
             running = true
-            thread(name = "webcam-drain") { drainLoop() }
+            val codec = encoder!!
+            thread(name = "webcam-drain") { drainLoop(request, stream, codec) }
             openCamera()
             log.i("Webcam streaming to $host:$port")
         } catch (e: Exception) {
@@ -108,13 +112,16 @@ class WebcamStreamer(private val context: Context) {
      * or the video socket: it closes the current capture session/device and reopens the other
      * lens onto the same encoder input surface, so the PC sees one continuous stream.
      */
-    fun switchCamera(facing: String) {
-        if (!running) return
+    @Synchronized
+    internal fun switchCamera(video: VideoSession?, packet: Packet, facing: String) {
+        val owner = request ?: return
+        if (!running || !owner.matches(video, packet)) return
         val next = facingFromString(facing)
         if (next == lensFacing) return
         lensFacing = next
         val handler = cameraHandler ?: return
         handler.post {
+            if (request !== owner || owner.session.closed) return@post
             try { session?.close() } catch (_: Exception) {}
             try { camera?.close() } catch (_: Exception) {}
             session = null; camera = null
@@ -131,6 +138,8 @@ class WebcamStreamer(private val context: Context) {
     }
 
     private fun openCamera() {
+        val owner = request ?: return
+        if (owner.session.closed) return
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val cameraId = pickCamera(manager, lensFacing)
         fpsRange = pickFpsRange(manager, cameraId)
@@ -143,24 +152,26 @@ class WebcamStreamer(private val context: Context) {
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
+                    if (request !== owner || owner.session.closed) { device.close(); return }
                     camera = device
-                    startSession(device)
+                    startSession(device, owner)
                 }
-                override fun onDisconnected(device: CameraDevice) { device.close() }
+                override fun onDisconnected(device: CameraDevice) { device.close(); stop(owner) }
                 override fun onError(device: CameraDevice, error: Int) {
                     log.e(RuntimeException("camera error $error"), "Camera open error")
                     device.close()
+                    stop(owner)
                 }
             }, cameraHandler)
         } catch (e: SecurityException) {
             log.e(e, "Camera permission missing at open")
-            stop()
+            stop(owner)
         }
     }
 
-    private fun startSession(device: CameraDevice) {
+    private fun startSession(device: CameraDevice, owner: VideoRequest) {
         val surface = inputSurface ?: return
-        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+        val captureRequest = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
             addTarget(surface)
             // Pin the frame rate so it can't drop to ~15 fps in low light (which reads as lag),
             // and turn off video stabilization, which delays frames by a few frames to smooth them.
@@ -173,12 +184,13 @@ class WebcamStreamer(private val context: Context) {
         @Suppress("DEPRECATION")
         device.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(configured: CameraCaptureSession) {
+                if (request !== owner || owner.session.closed) { configured.close(); return }
                 session = configured
-                configured.setRepeatingRequest(request.build(), null, cameraHandler)
+                configured.setRepeatingRequest(captureRequest.build(), null, cameraHandler)
             }
             override fun onConfigureFailed(configured: CameraCaptureSession) {
                 log.e(RuntimeException("session config failed"), "Capture session failed")
-                stop()
+                stop(owner)
             }
         }, cameraHandler)
     }
@@ -219,52 +231,51 @@ class WebcamStreamer(private val context: Context) {
             ?: ranges.filter { it.upper == target }.minByOrNull { it.lower } // any range that hits target
     }
 
-    private fun drainLoop() {
-        val codec = encoder ?: return
+    private fun drainLoop(owner: VideoRequest, stream: VideoTransport, codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         try {
-            while (running) {
+            while (request === owner && !owner.session.closed) {
                 val index = codec.dequeueOutputBuffer(info, 10_000)
                 if (index >= 0) {
                     val buffer = codec.getOutputBuffer(index)
                     if (buffer != null && info.size > 0) {
                         buffer.position(info.offset)
                         buffer.limit(info.offset + info.size)
-                        val frame = ByteArray(info.size)
-                        buffer.get(frame)
-                        sendFrame(frame)
+                        stream.writeFrame(buffer)
                     }
                     codec.releaseOutputBuffer(index, false)
                 }
             }
         } catch (e: Exception) {
-            if (running) log.w(e, "Encoder drain ended")
+            if (request === owner && !owner.session.closed) log.w(e, "Encoder drain ended")
+        } finally {
+            stop(owner)
         }
     }
 
     @Synchronized
-    private fun sendFrame(frame: ByteArray) {
-        val stream = out ?: return
-        try {
-            stream.writeInt(frame.size) // 4-byte big-endian length prefix
-            stream.write(frame)
-            stream.flush()
-        } catch (e: Exception) {
-            log.w(e, "Video socket write failed; stopping")
-            running = false
-        }
+    internal fun stop(video: VideoSession?, packet: Packet) {
+        if (request?.matches(video, packet) == true) stop()
     }
 
+    @Synchronized
+    private fun stop(owner: VideoRequest) {
+        if (request === owner) stop()
+    }
+
+    @Synchronized
     fun stop() {
+        if (request == null) return
         running = false
+        request = null
+        try { transport?.close() } catch (e: java.io.IOException) { log.v(e, "Closing webcam video") }
         try { session?.close() } catch (_: Exception) {}
         try { camera?.close() } catch (_: Exception) {}
         try { encoder?.stop(); encoder?.release() } catch (_: Exception) {}
         try { inputSurface?.release() } catch (_: Exception) {}
-        try { out?.close(); socket?.close() } catch (_: Exception) {}
         cameraThread?.quitSafely()
         session = null; camera = null; encoder = null; inputSurface = null
-        out = null; socket = null; cameraThread = null; cameraHandler = null
+        transport = null; cameraThread = null; cameraHandler = null
         ConduitService.instance?.setCameraActive(false)
         log.i("Webcam streaming stopped")
     }

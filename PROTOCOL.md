@@ -1,4 +1,4 @@
-# Conduit Wire Protocol v3
+# Conduit Wire Protocol v4
 
 This document is the single source of truth shared by the Windows and Android apps.
 Both implementations MUST stay in sync with it.
@@ -9,10 +9,10 @@ Both implementations MUST stay in sync with it.
 |---------------------|------|-----------|
 | Discovery beacon    | 5461 | UDP (broadcast) |
 | Session / features  | 5462 | TCP |
-| Webcam video stream | 5463 | TCP (H.264) |
-| Screen mirror stream| 5464 | TCP (H.264) |
+| Webcam video stream | 5463 | TCP (AES-256-GCM H.264) |
+| Screen mirror stream| 5464 | TCP (AES-256-GCM H.264) |
 | File stream (big files) | 5465 | TCP (raw, AES-256-GCM blocks) |
-| Desktop mirror stream | 5466 | TCP (H.264) |
+| Desktop mirror stream | 5466 | TCP (AES-256-GCM H.264) |
 
 ## 1. Discovery (UDP 5461)
 
@@ -26,7 +26,7 @@ whenever the app starts. Listeners de-duplicate by `deviceId`.
   "name": "Vaibhav's Galaxy",
   "type": "android",          // "android" | "windows"
   "tcpPort": 5462,
-  "protocol": 3
+  "protocol": 4
 }
 ```
 
@@ -98,27 +98,19 @@ Every decrypted payload is a JSON object with this envelope:
 | `device-status`       | android → win    | `{ ringerMode }` — ringer mode: `"silent"` \| `"vibrate"` \| `"normal"` |
 | `sms-list`            | android → win    | `{ threads: [{ address, name, snippet, ts }] }` |
 | `sms-send`            | win → android    | `{ address, body }` |
-| `webcam-start`        | win → android    | `{ port, facing }` — start streaming the phone camera to this PC's webcam port (default 5463). `facing` = `"front"` (default) or `"back"` |
-| `webcam-stop`         | win → android    | `{}` — stop the webcam stream |
-| `webcam-switch`       | win → android    | `{ facing }` — flip the live webcam stream to the `"front"` or `"back"` camera without reconnecting |
-| `screen-start`        | win → android    | `{ port }` — start mirroring the phone screen to the PC on this TCP port (default 5464) |
-| `screen-stop`         | win → android    | `{}` — stop mirroring the phone screen |
+| `webcam-start`        | win → android    | `{ streamId, port, facing }` — ask the phone to stream its camera to the PC on 5463. `facing` is `"front"` or `"back"` |
+| `webcam-stop`         | win → android    | `{ streamId }` — stop the specified webcam stream |
+| `webcam-switch`       | win → android    | `{ streamId, facing }` — switch the live stream to the `"front"` or `"back"` camera |
+| `screen-start`        | win → android    | `{ streamId, port }` — ask the phone to mirror its screen to the PC on 5464, subject to Android screen-capture consent |
+| `screen-stop`         | win → android    | `{ streamId }` — cancel or stop the specified phone-screen stream |
 | `input`               | win → android    | `{ action, x, y, x2, y2, durationMs, key, text }` — remote control while mirroring (see below) |
-| `desktop-start`       | android → win    | `{ port }` — ask the PC to mirror its **primary display** to this TCP port on the phone (default 5466). The PC connects out to `phoneIp:port` and streams H.264 there |
-| `desktop-stop`        | android → win    | `{}` — stop mirroring the PC desktop |
+| `desktop-start`       | android → win    | `{ streamId, port }` — ask the PC to mirror its primary display to the phone on 5466 |
+| `desktop-stop`        | android → win    | `{ streamId }` — stop the specified PC-desktop stream |
 | `disconnect`          | both             | `{}` — sender is closing the session on purpose; receiver should not auto-reconnect until the user reconnects |
 | `unpair`              | both             | `{}` — sender forgot this peer; receiver deletes its own pairing too so both sides return to a clean unpaired state (sent as the final flushed packet, then the session closes) |
 | `error`               | both             | `{ code, message }` |
 
-**Video streams** (webcam, phone-screen mirror, PC-desktop mirror) are far too heavy for the JSON
-session channel, so each uses its own dedicated TCP port (5463 webcam, 5464 phone screen, 5466 PC
-desktop). The control packets above only tell the peer *when* and *where* to connect; the **sender**
-then opens the video socket to the **receiver** and writes **length-prefixed Annex-B H.264 access
-units** (4-byte big-endian length + payload, same framing as §2 but never encrypted — it is raw
-video on a separate port). For webcam and phone-screen the phone is the sender (it connects out to
-the PC); for the PC desktop the phone is the receiver, so it **listens** on 5466 and the PC connects
-out to it. `screen-start` first prompts the phone user for the system screen-capture consent before
-any frame is sent.
+**Video streams** use the dedicated authenticated transport in §7.
 
 **PC desktop mirror** (`desktop-start`) is the reverse of the phone-screen mirror: the phone views
 and controls the PC. The PC captures its primary display, encodes H.264, and streams it to the
@@ -126,8 +118,7 @@ phone's port 5466; the phone decodes it to a full-screen surface. Touches on tha
 `pc-input` packets with **absolute** `0..1` coordinates over the primary display — a tap moves the
 PC cursor there and clicks, a drag presses/moves/releases, a long-press right-clicks — so control is
 direct (touch where you want to click) rather than the relative touchpad model. All that input rides
-the encrypted 5462 session; only the raw video is on the open 5466 port, same trust model as the
-other video streams (LAN-local).
+the encrypted 5462 control session. Video uses the authenticated encrypted stream on 5466.
 
 **Remote input** (`input`) lets the PC drive the phone while its screen is mirrored. `x`/`y`/`x2`/`y2`
 are normalized `0..1` coordinates over the phone screen, so they're resolution-independent. `action`:
@@ -183,10 +174,10 @@ count against the offered `size`.
 3. Compute `sharedKey = SHA-256(ECDH(localPrivate, peerPublic))` and
    `context = SHA-256(SHA-256(clientIdentity) || SHA-256(serverIdentity))`.
    The identity inputs are the original frame payload bytes.
-4. Derive four 256-bit keys using SP 800-108 counter mode with HMAC-SHA256,
+4. Derive five 256-bit keys using SP 800-108 counter mode with HMAC-SHA256,
    `sharedKey` as the key and `context` as the context. The exact ASCII labels are
    `Conduit/3 client-to-server`, `Conduit/3 server-to-client`, `Conduit/3 file-stream`,
-   and `Conduit/3 pairing`.
+   `Conduit/3 pairing`, and `Conduit/4 video`. The first four labels retain their v3 domain names.
 5. Each side sends the ASCII plaintext `Conduit/3 key confirmation` under its
    outbound key. Each side verifies the incoming frame under its inbound key
    before permitting packet exchange. Each AES-256-GCM frame uses a random
@@ -247,9 +238,62 @@ have saved a pairing. The pinned entry can be forgotten before retrying.
 An existing pairing retains its pinned key until it is forgotten. A reconnect
 with that key performs fresh key confirmation and needs no pairing prompt.
 
-## 7. Versioning
+## 7. Dedicated video transport
 
-`protocol` must be the integer 3. Upgrade both Windows and Android peers together.
-Version 3 rejects older handshakes, including the version 2 pairing exchange.
-Existing valid P-256 pairings use the same stored keys and reconnect after both
-peers upgrade. Version 3 cannot determine whether an older pairing was intercepted.
+The video receiver listens before sending the authenticated start packet. The webcam and
+phone-screen receivers are on Windows. The PC-desktop receiver is on Android. The sender
+connects to the IP address of its authenticated control peer using the feature's fixed port.
+`streamId` is 16 bytes encoded as 32 lowercase hex characters on the control channel. The
+receiver constructs it from an increasing positive 64-bit big-endian session counter and
+eight cryptographically random bytes. The sender rejects counters that fail to advance for
+that kind in the same control session. Stop and camera-switch packets match both the
+original control session and stream ID. Phone screen capture still requires Android's
+system consent for that specific request.
+
+Starting or accepting a request creates a 60-second monotonic deadline. A request admits
+one authenticated video connection. An unsuccessful authentication leaves it available
+until it expires. Once a sender's proof is verified and the request is claimed, the
+request stays consumed even if the acknowledgment or stream fails. A retry requires a new
+start packet and ID. Control-session closure or revocation invalidates pending requests
+and ends their active video streams. Listeners allow up to four simultaneous authentication
+attempts, each with an absolute two-second deadline bounded by the request deadline.
+
+Derive three 256-bit keys using the same SP 800-108 KDF as §5. Use the session's
+`Conduit/4 video` key as the KDF key and `kind(1) || streamId(16)`, in binary, as
+the context. Kind byte `1` means Android camera to Windows, `2` means Android screen to
+Windows, and `3` means Windows desktop to Android. The ASCII labels are
+`Conduit/4 video sender proof`, `Conduit/4 video receiver proof`, and
+`Conduit/4 video sender frames`. Only the sender transmits video frames.
+
+```
+Sender   → Receiver   streamId(16) || senderRandom(32)
+Receiver → Sender     receiverRandom(32)
+Sender   → Receiver   HMAC-SHA256(senderProofKey, transcript)
+Receiver → Sender     HMAC-SHA256(receiverProofKey, transcript)
+```
+
+The transcript is `streamId || senderRandom || receiverRandom`, using fresh random
+values on each TCP attempt. Proofs are compared in constant time. The sender verifies
+the receiver's proof before sending any video. After the exchange, the sender writes
+the following binary record for each Annex-B H.264 access unit.
+
+```
+plaintextLength(4, big-endian) || AES-256-GCM ciphertext(length) || tag(16)
+```
+
+The four encoded length bytes are GCM associated data. The 96-bit nonce is four
+zero bytes followed by the big-endian 64-bit record index. Each endpoint starts
+at index zero and allows at most 2^32 records per stream key. The index is implicit
+in TCP record order. A repeated, omitted, or modified record fails authentication.
+Receivers validate the length (1 to 8,388,608 bytes inclusive) before
+allocating buffers and only pass the access unit to the decoder after checking the tag.
+An invalid length, tag, truncated record, or 15-second record read timeout ends the stream.
+This construction uses the nonce uniqueness requirement in
+[NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38D.pdf).
+
+## 8. Versioning
+
+`protocol` must be the integer 4. Upgrade both Windows and Android peers together.
+Version 4 rejects older handshakes and uses the v3 pairing exchange and stored P-256
+keys. Existing valid pairings reconnect after both peers upgrade. The upgrade cannot
+determine whether an older pairing was intercepted.
