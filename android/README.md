@@ -25,6 +25,9 @@ The APK lands in `app/build/outputs/apk/debug/app-debug.apk`. Install it:
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+For release builds, supply the existing signing key through the configuration in
+[SECURITY.md](../SECURITY.md).
+
 > **Note on this machine:** this PC has a documented loopback/Selector fault that the
 > global `~/.gradle/gradle.properties` already works around (`-Djdk.net.unixdomain.tmpdir=C:\Temp`),
 > which is why Android Studio builds succeed. The same arg is mirrored into
@@ -51,7 +54,7 @@ app/src/main/java/io/conduit/
 ├── logging/                   Timber + rotating file logger
 ├── network/                   Crypto, FrameCodec, Discovery, PeerConnection, ConduitNode
 ├── model/Device.kt            device + ports model
-├── storage/AppStore.kt        identity, settings, paired devices (SharedPreferences)
+├── storage/                   protected identity, settings, paired devices
 ├── runtime/ConduitRuntime.kt  process-wide handle for the UI
 ├── service/ConduitService.kt  foreground service that owns the node
 ├── features/                  clipboard, media, file, battery, status, remote, sms, notifications

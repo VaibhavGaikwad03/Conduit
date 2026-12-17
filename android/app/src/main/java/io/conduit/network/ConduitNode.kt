@@ -36,10 +36,7 @@ class ConduitNode(private val store: AppStore) {
     private val log = ConduitLog.tag("Node")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val crypto: CryptoService = CryptoService.loadOrCreate(store.privateKey, store.publicKey).also {
-        store.privateKey = it.privateKeyBase64
-        store.publicKey = it.publicKeyBase64
-    }
+    private val crypto = store.loadIdentity()
 
     val self = DeviceInfo(
         deviceId = store.deviceId,

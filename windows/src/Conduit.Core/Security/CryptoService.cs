@@ -15,29 +15,30 @@ public sealed class CryptoService
 {
     private readonly ECDiffieHellman _ecdh;
 
-    public CryptoService()
+    public CryptoService() : this(ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256))
     {
-        _ecdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
     }
 
-    /// <summary>Load a persisted key pair from a base64 PKCS#8 private key, or generate a fresh one.</summary>
-    public static CryptoService LoadOrCreate(string? privateKeyB64, out string privateKeyExport)
+    private CryptoService(ECDiffieHellman ecdh) => _ecdh = ecdh;
+
+    internal static CryptoService ImportIdentity(ReadOnlySpan<byte> privateKey)
     {
-        var svc = new CryptoService();
-        if (!string.IsNullOrEmpty(privateKeyB64))
+        var ecdh = ECDiffieHellman.Create();
+        try
         {
-            try
-            {
-                svc._ecdh.ImportPkcs8PrivateKey(Convert.FromBase64String(privateKeyB64), out _);
-            }
-            catch
-            {
-                // fall through to fresh key
-            }
+            ecdh.ImportPkcs8PrivateKey(privateKey, out int read);
+            if (read != privateKey.Length || ecdh.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7")
+                throw new CryptographicException("Invalid P-256 identity");
+            return new CryptoService(ecdh);
         }
-        privateKeyExport = Convert.ToBase64String(svc._ecdh.ExportPkcs8PrivateKey());
-        return svc;
+        catch
+        {
+            ecdh.Dispose();
+            throw;
+        }
     }
+
+    internal byte[] ExportIdentity() => _ecdh.ExportPkcs8PrivateKey();
 
     /// <summary>Our public key, base64 SubjectPublicKeyInfo, to send in the identity packet.</summary>
     public string PublicKeyBase64 => Convert.ToBase64String(_ecdh.ExportSubjectPublicKeyInfo());

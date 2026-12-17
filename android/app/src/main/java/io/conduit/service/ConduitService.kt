@@ -16,6 +16,7 @@ import io.conduit.logging.ConduitLog
 import io.conduit.network.ConduitNode
 import io.conduit.runtime.ConduitRuntime
 import io.conduit.storage.AppStore
+import io.conduit.storage.IdentityStorageException
 import io.conduit.ui.MainActivity
 
 /**
@@ -30,10 +31,20 @@ class ConduitService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, buildNotification())
+        }
+        try {
+            node = ConduitNode(AppStore(this))
+        } catch (e: IdentityStorageException) {
+            ConduitRuntime.lastEvent.value = e.message.orEmpty()
+            stopSelf()
+            return
+        }
         acquireMulticastLock()
 
-        val store = AppStore(this)
-        node = ConduitNode(store)
         hub = FeatureHub(applicationContext, node)
 
         node.onDevicesChanged = { ConduitRuntime.refreshDevices() }
@@ -53,11 +64,6 @@ class ConduitService : Service() {
         node.start()
         hub.start()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, buildNotification())
-        }
         instance = this
         log.i("Conduit service started")
     }
@@ -111,14 +117,15 @@ class ConduitService : Service() {
 
     fun isScreenCapturePending(prompt: String) = hub.screen.isPending(prompt)
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
+        if (::node.isInitialized) START_STICKY else START_NOT_STICKY
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         instance = null
-        hub.stop()
-        node.stop()
+        if (::hub.isInitialized) hub.stop()
+        if (::node.isInitialized) node.stop()
         ConduitRuntime.node = null
         ConduitRuntime.files = null
         multicastLock?.let { if (it.isHeld) it.release() }

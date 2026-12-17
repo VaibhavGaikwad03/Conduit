@@ -103,6 +103,11 @@ public partial class App : Application
             await _node.StartAsync();
             log.Information("Conduit started successfully");
         }
+        catch (IdentityStorageException ex)
+        {
+            System.Windows.MessageBox.Show(ex.Message, "Conduit", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown();
+        }
         catch (Exception ex)
         {
             log.Error(ex, "Startup failed");

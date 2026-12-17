@@ -76,12 +76,7 @@ public sealed class ConduitNode : IAsyncDisposable
     public ConduitNode(AppStore store)
     {
         _store = store;
-        _crypto = CryptoService.LoadOrCreate(store.Config.PrivateKey, out var privateKey);
-        if (store.Config.PrivateKey != privateKey)
-        {
-            store.Config.PrivateKey = privateKey;
-            store.Save();
-        }
+        _crypto = store.Identity;
 
         _self = new DeviceInfo
         {

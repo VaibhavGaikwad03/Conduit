@@ -2,24 +2,29 @@ package io.conduit.storage
 
 import android.content.Context
 import android.os.Build
+import android.util.Base64
+import io.conduit.logging.ConduitLog
 import io.conduit.model.DeviceType
 import io.conduit.model.PairedDevice
+import io.conduit.network.CryptoService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 /**
- * Persisted identity, settings, and the trusted-device list, backed by SharedPreferences.
+ * Persists settings and peer pins in preferences, and wraps the identity key in Android Keystore.
  */
-class AppStore(context: Context) {
+class AppStore internal constructor(context: Context, private val identityKeyAlias: String) {
+    constructor(context: Context) : this(context, "io.conduit.identity.wrap.v1")
+
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("conduit", Context.MODE_PRIVATE)
 
     /**
-     * A stable identity for this phone. Derived from Settings.Secure.ANDROID_ID so it survives an
-     * app reinstall (same signing key + device + user), which keeps the PC's stored pairing valid
-     * across rebuilds instead of orphaning it under a fresh random id every install. Falls back to
-     * a persisted random UUID when ANDROID_ID is unavailable or the known-buggy shared value.
+     * A stable ID derived from ANDROID_ID with a persisted UUID fallback. Pairings also
+     * require the same private key, which Android retains across in-place app updates.
      */
     val deviceId: String
         get() = prefs.getString("deviceId", null) ?: run {
@@ -34,7 +39,7 @@ class AppStore(context: Context) {
             } else {
                 UUID.randomUUID().toString()
             }
-            prefs.edit().putString("deviceId", id).apply()
+            check(prefs.edit().putString("deviceId", id).commit()) { "Device ID could not be saved" }
             id
         }
 
@@ -44,13 +49,41 @@ class AppStore(context: Context) {
         }
         set(v) = prefs.edit().putString("deviceName", v).apply()
 
-    var privateKey: String?
-        get() = prefs.getString("privateKey", null)
-        set(v) = prefs.edit().putString("privateKey", v).apply()
-
-    var publicKey: String?
-        get() = prefs.getString("publicKey", null)
-        set(v) = prefs.edit().putString("publicKey", v).apply()
+    internal fun loadIdentity(): CryptoService = synchronized(identityLock) {
+        try {
+            val storedPublic = prefs.getString("publicKey", null)
+            val legacyPrivate = prefs.getString("privateKey", null)
+            val store = IdentityKeyStore(File(appContext.noBackupFilesDir, "identity.v1"), identityKeyAlias)
+            val id = deviceId
+            val protected = store.load(id)
+            val identity = when {
+                protected != null -> {
+                    check(storedPublic == null || protected.publicKeyBase64 == storedPublic)
+                    protected
+                }
+                legacyPrivate != null -> {
+                    val privateBytes = Base64.decode(legacyPrivate, Base64.NO_WRAP)
+                    try {
+                        store.save(id, CryptoService.importIdentity(privateBytes, checkNotNull(storedPublic)))
+                    } finally {
+                        privateBytes.fill(0)
+                    }
+                }
+                else -> {
+                    // Any surviving identity state can signal a missing protected record.
+                    check(storedPublic == null && !store.hasWrappingKey() && pairedDevices().isEmpty())
+                    store.save(id, CryptoService.createIdentity())
+                }
+            }
+            check(prefs.edit().putString("publicKey", identity.publicKeyBase64)
+                .remove("privateKey").commit()) { "Identity metadata could not be saved" }
+            identity
+        } catch (e: Exception) {
+            // Provider and parsing exceptions can contain input. Log only the error class.
+            ConduitLog.tag("Storage").e("Device identity storage failed (${e.javaClass.simpleName})")
+            throw IdentityStorageException()
+        }
+    }
 
     var autoAcceptFromPaired: Boolean
         get() = prefs.getBoolean("autoAccept", true)
@@ -104,6 +137,11 @@ class AppStore(context: Context) {
     }
 
     private companion object {
+        val identityLock = Any()
         val pairedLock = Any()
     }
 }
+
+internal class IdentityStorageException : IOException(
+    "Conduit could not open its device identity. Unlock this device and reopen Conduit. Keep the app data for recovery.",
+)

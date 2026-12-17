@@ -14,6 +14,29 @@ android/.idea/
 android/captures/
 *.iml
 
+# --- Local credentials and device identity state ---
+keystore.properties
+signing.properties
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.pfx
+*.p12
+*.pkcs12
+*.pk8
+*.pem
+*.key
+*.secrets.json
+secrets.json
+config.json
+config.json.*
+conduit.xml
+conduit.xml.bak
+identity.v1
+identity.v1.*
+
 # --- misc ---
 .DS_Store
 Thumbs.db
