@@ -2,6 +2,7 @@ package io.conduit.network
 
 import android.os.SystemClock
 import io.conduit.logging.ConduitLog
+import io.conduit.model.ConnectionState
 import io.conduit.model.DeviceInfo
 import io.conduit.model.DeviceType
 import io.conduit.model.PairedDevice
@@ -14,6 +15,9 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -23,6 +27,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
 
 class PairingPrompt(val deviceName: String, val code: String, val closed: Deferred<Unit>,
     val respond: (Boolean) -> Unit)
@@ -32,7 +37,12 @@ class PairingPrompt(val deviceName: String, val code: String, val closed: Deferr
  * The service creates one, wires its callbacks, and calls sendTo / broadcast.
  * Mirrors the .NET ConduitNode.
  */
-class ConduitNode(private val store: AppStore) {
+class ConduitNode internal constructor(
+    private val store: AppStore,
+    private val port: Int,
+    private val useDiscovery: Boolean,
+) {
+    constructor(store: AppStore) : this(store, Ports.TCP, true)
     private val log = ConduitLog.tag("Node")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -55,203 +65,321 @@ class ConduitNode(private val store: AppStore) {
         val closed = CompletableDeferred<Unit>()
     }
 
-    // Devices the user manually disconnected: don't auto-reconnect until they reconnect.
-    private val suppressReconnect = ConcurrentHashMap.newKeySet<String>()
-
-    // Devices with an outbound dial already in flight — stops a second beacon from
-    // opening a duplicate connection before the first has finished its handshake.
-    private val connecting = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
-    private val discovery = DeviceDiscovery(self, ::onBeacon)
+    // The pairing lock also serializes peer ownership, dials, and reconnect policy.
+    private val held = mutableSetOf<String>()
+    private val connecting = mutableMapOf<String, Dial>()
+    private val retries = mutableMapOf<String, Job>()
+    private val endpointSeen = mutableMapOf<String, Long>()
+    private val sockets = mutableMapOf<Socket, PeerConnection?>()
+    private val pending = mutableSetOf<Socket>()
+    private val discovery = DeviceDiscovery(self, ::observeEndpoint, scope)
     private var serverSocket: ServerSocket? = null
+    private var running = false
+
+    private class Dial(val socket: Socket, val manual: Boolean) {
+        val ready = CompletableDeferred<Boolean>()
+    }
 
     // Callbacks the UI/service subscribe to.
     var onDevicesChanged: (() -> Unit)? = null
     var onPeerConnected: ((DeviceInfo) -> Unit)? = null
     var onPeerDisconnected: ((DeviceInfo) -> Unit)? = null
-    internal var onPacket: ((DeviceInfo, Packet, VideoSession?) -> Unit)? = null
+    internal var onPacket: ((DeviceInfo, Packet, PeerConnection) -> Unit)? = null
     /** Present the user's confirmation prompt and respond with their decision. */
     // The UI shows a confirm/reject dialog, then calls the provided respond() with the decision.
     var onPairingRequest: ((PairingPrompt) -> Unit)? = null
 
-    val knownDevices: List<DeviceInfo> get() = known.values.toList()
+    val knownDevices: List<DeviceInfo> get() = synchronized(pairingLock) { known.values.map { it.copy() } }
 
-    fun start() {
-        // Surface remembered peers up front (as offline) so the user can see and manage them
-        // before any beacon arrives — including stale ones left by a peer reinstall.
+    fun start() = synchronized(pairingLock) {
+        check(scope.isActive) { "This node has stopped" }
+        if (running) return
         for (p in store.pairedDevices()) {
-            known.putIfAbsent(
-                p.deviceId,
-                DeviceInfo(deviceId = p.deviceId, name = p.name, type = p.type, isPaired = true),
-            )
+            known.putIfAbsent(p.deviceId, DeviceInfo(
+                deviceId = p.deviceId, name = p.name, type = p.type,
+                isPaired = true, state = ConnectionState.DISCONNECTED,
+            ))
         }
 
-        val server = ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(Ports.TCP))
+        val server = ServerSocket()
+        try {
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(port))
+            self.tcpPort = server.localPort
+            if (useDiscovery) discovery.start()
+        } catch (e: Exception) {
+            runCatching { server.close() }
+            throw e
         }
         serverSocket = server
+        running = true
         scope.launch { acceptLoop(server) }
-        discovery.start()
-        scope.launch { heartbeatLoop() }
-        log.i("Conduit node '${self.name}' started on TCP ${Ports.TCP}")
+        log.i("Conduit node started (deviceId=${self.deviceId}, port=${self.tcpPort})")
     }
 
-    // ---- Incoming connections -------------------------------------------------
-
-    private fun acceptLoop(server: ServerSocket) {
-        while (scope.isActive) {
+    private suspend fun acceptLoop(server: ServerSocket) {
+        while (scope.isActive && !server.isClosed) {
             try {
                 val client = server.accept()
-                log.d("Incoming TCP from ${client.inetAddress?.hostAddress}")
-                handleConnection(client)
+                synchronized(pairingLock) {
+                    if (ownSocketLocked(client)) startSessionLocked(client, null, null)
+                    else runCatching { client.close() }
+                }
             } catch (e: Exception) {
-                if (scope.isActive) log.w(e, "Accept loop error")
+                if (server.isClosed || !scope.isActive) return
+                log.w("TCP accept failed (errorType=${e.javaClass.simpleName})")
+                delay(500)
             }
         }
     }
 
-    private fun handleConnection(socket: Socket) {
-        val conn = PeerConnection(socket, crypto, self, store)
-        wire(conn)
-        conn.start()
+    private fun ownSocketLocked(socket: Socket): Boolean {
+        if (!running || pending.size >= ConnectionPolicy.PENDING_LIMIT) return false
+        sockets[socket] = null
+        pending.add(socket)
+        return true
     }
 
-    // ---- Outgoing connections -------------------------------------------------
+    private fun startSessionLocked(socket: Socket, id: String?, dial: Dial?): PeerConnection? {
+        return try {
+            val conn = PeerConnection(socket, crypto, self, store, id, dial?.manual == true)
+            sockets[socket] = conn
+            conn.reserveSession = ::reserveSession
+            conn.onHandshaked = { activate(socket, conn, it) }
+            conn.onPacket = { packet -> conn.peer?.let { onIncoming(conn, it, packet) } }
+            conn.onDisconnected = { sessionEnded(conn) }
+            val job = scope.launch { conn.run() }
+            job.invokeOnCompletion { synchronized(pairingLock) { releaseSocketLocked(socket) } }
+            if (id != null) refreshStateLocked(id)
+            conn
+        } catch (e: Exception) {
+            log.d("Could not open TCP session (errorType=${e.javaClass.simpleName})")
+            releaseSocketLocked(socket)
+            null
+        }
+    }
 
-    private fun onBeacon(device: DeviceInfo) {
-        val isNew = !known.containsKey(device.deviceId)
-        known.compute(device.deviceId) { _, existing ->
-            (existing ?: device).apply {
-                name = device.name
-                ipAddress = device.ipAddress
-                tcpPort = device.tcpPort
-                lastSeen = System.currentTimeMillis()
-                isPaired = store.isPaired(device.deviceId)
+    private fun releaseSocketLocked(socket: Socket) {
+        pending.remove(socket)
+        sockets.remove(socket)
+        runCatching { socket.close() }
+    }
+
+    internal fun observeEndpoint(device: DeviceInfo) {
+        if (device.protocol != Ports.PROTOCOL_VERSION || device.ipAddress == null ||
+            device.tcpPort !in 1..65535 || device.deviceId == self.deviceId) return
+
+        synchronized(pairingLock) {
+            if (!running) return
+            val entry = known.getOrPut(device.deviceId) { DeviceInfo(device.deviceId, device.name, device.type) }
+            val updated = entry.ipAddress != device.ipAddress || entry.tcpPort != device.tcpPort
+            if (!peers.containsKey(device.deviceId)) entry.name = device.name
+            entry.ipAddress = device.ipAddress
+            entry.tcpPort = device.tcpPort
+            entry.lastSeen = System.currentTimeMillis()
+            entry.isPaired = store.isPaired(device.deviceId)
+            endpointSeen[device.deviceId] = SystemClock.elapsedRealtime()
+            scheduleRetryLocked(device.deviceId)
+            if (updated) onDevicesChanged?.invoke()
+        }
+    }
+
+    fun connect(device: DeviceInfo) { connectWhenReady(device) }
+
+    private fun connectWhenReady(device: DeviceInfo): Deferred<Boolean> = synchronized(pairingLock) {
+        if (!running) return CompletableDeferred(false)
+        held.remove(device.deviceId)
+        cancelRetryLocked(device.deviceId)
+        if (peers[device.deviceId]?.isReady != true && connecting[device.deviceId]?.manual == false)
+            cancelDialLocked(device.deviceId, null)
+        val entry = known.getOrPut(device.deviceId) { device }
+        startDialLocked(if (entry.ipAddress != null) entry else device, manual = true)
+    }
+
+    private fun startDialLocked(endpoint: DeviceInfo, manual: Boolean): Deferred<Boolean> {
+        val id = endpoint.deviceId
+        val ip = endpoint.ipAddress ?: return CompletableDeferred(false)
+        if (!running) return CompletableDeferred(false)
+        if (peers[id]?.isReady == true) return CompletableDeferred(true)
+        connecting[id]?.let { return it.ready }
+        val socket = Socket()
+        if (!ownSocketLocked(socket)) {
+            socket.close()
+            return CompletableDeferred(false)
+        }
+        val dial = Dial(socket, manual)
+        connecting[id] = dial
+        val targetPort = endpoint.tcpPort
+        refreshStateLocked(id)
+        scope.launch { dial(id, ip, targetPort, dial) }
+        return dial.ready
+    }
+
+    private suspend fun dial(id: String, address: String, port: Int, dial: Dial) {
+        var conn: PeerConnection? = null
+        try {
+            dial.socket.connect(InetSocketAddress(address, port), 5000)
+            conn = synchronized(pairingLock) {
+                if (!running || connecting[id] !== dial) return
+                startSessionLocked(dial.socket, id, dial)
             }
-        }
-        if (isNew) {
-            log.i("Discovered ${device.name}")
-            onDevicesChanged?.invoke()
-        }
-        // Only one side dials (the smaller deviceId); the other only accepts. Both sides
-        // auto-dialing races to open two sockets at once and can "glare" — each keeps a
-        // different one and closes the other — which churns the session and breaks
-        // transfers. Explicit/pairing connects bypass this.
-        if (store.isPaired(device.deviceId) && !peers.containsKey(device.deviceId) && device.ipAddress != null &&
-            !suppressReconnect.contains(device.deviceId) &&
-            self.deviceId < device.deviceId
-        ) {
-            connect(device)
-        }
-    }
-
-    fun connect(device: DeviceInfo) {
-        connectWhenReady(device)
-    }
-
-    private fun connectWhenReady(device: DeviceInfo): CompletableDeferred<Unit> {
-        // An explicit connect clears any manual-disconnect suppression.
-        suppressReconnect.remove(device.deviceId)
-        if (peers.containsKey(device.deviceId) || device.ipAddress == null) return CompletableDeferred(Unit)
-        val ready = CompletableDeferred<Unit>()
-        connecting.putIfAbsent(device.deviceId, ready)?.let { return it }
-        val dial = scope.launch {
-            val socket = Socket()
-            try {
-                log.i("Connecting to ${device.name} @ ${device.ipAddress}:${device.tcpPort}")
-                socket.connect(InetSocketAddress(device.ipAddress, device.tcpPort), 5000)
-                val conn = PeerConnection(socket, crypto, self, store, device.deviceId)
-                wire(conn)
-                conn.start()
-                conn.awaitHandshake()
-            } catch (e: Exception) {
-                socket.close()
-                log.w(e, "Failed to connect to ${device.name}")
-            }
-        }
-        dial.invokeOnCompletion {
-            connecting.remove(device.deviceId, ready)
-            ready.complete(Unit)
-        }
-        return ready
-    }
-
-    private fun wire(conn: PeerConnection) {
-        conn.onHandshaked = { peer ->
-            // A completed session means someone reconnected on purpose — allow auto-reconnect again.
-            suppressReconnect.remove(peer.deviceId)
-            peer.isPaired = conn.isAuthenticated
-
-            // Keep exactly one live session per peer. A burst of duplicate connections
-            // (both sides dialing, or several beacons before the first handshake lands)
-            // would otherwise let a single file's packets race across sockets and truncate
-            // session-based transfers. Adopt the first connection to arrive and drop any
-            // later duplicate — never the established one, which may be mid-transfer.
-            val existing = peers.putIfAbsent(peer.deviceId, conn)
-            if (existing != null && existing !== conn) {
-                log.i("Duplicate session with ${peer.name}; dropping the redundant connection")
-                conn.close()
-            } else {
-                known[peer.deviceId] = peer
-                pruneStaleDuplicates(peer)
-                log.i("Peer connected: ${peer.name} (paired=${peer.isPaired})")
-                onPeerConnected?.invoke(peer)
-                onDevicesChanged?.invoke()
-            }
-        }
-        conn.onPacket = { packet -> conn.peer?.let { onIncoming(conn, it, packet) } }
-        conn.onDisconnected = {
-            invalidatePairing(conn)
-            conn.peer?.let { p ->
-                // Only the currently-registered connection owns the peer entry. A superseded
-                // duplicate closing must not evict the live session or fire "disconnected".
-                if (peers.remove(p.deviceId, conn)) {
-                    onPeerDisconnected?.invoke(p)
-                    onDevicesChanged?.invoke()
+            if (conn == null) return
+            conn.awaitHandshake()
+            // In a crossed dial, the winning inbound handshake completes the same readiness signal.
+            if (conn.duplicate) withTimeoutOrNull(10_000) { dial.ready.await() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (scope.isActive) log.d("Dial failed (deviceId=$id, errorType=${e.javaClass.simpleName})")
+        } finally {
+            synchronized(pairingLock) {
+                if (conn == null) releaseSocketLocked(dial.socket)
+                if (connecting[id] === dial) {
+                    connecting.remove(id)
+                    dial.ready.complete(peers[id]?.isReady == true)
+                    refreshStateLocked(id)
+                    scheduleRetryLocked(id)
                 }
             }
         }
     }
+
+    private fun reserveSession(conn: PeerConnection): Boolean = synchronized(pairingLock) {
+        val peer = checkNotNull(conn.peer)
+        if (!running || !conn.isEncrypted ||
+            (peer.deviceId in held && !(conn.remoteManualConnect && conn.hasPinnedIdentity))) return false
+        if (peers[peer.deviceId]?.isConnected == true) {
+            conn.markDuplicate()
+            log.d("Session rejected (deviceId=${peer.deviceId}, reason=duplicate)")
+            return false
+        }
+        peers[peer.deviceId] = conn
+        refreshStateLocked(peer.deviceId)
+        true
+    }
+
+    private fun activate(socket: Socket, conn: PeerConnection, peer: DeviceInfo): Unit = synchronized(pairingLock) {
+        if (!running || !conn.isEncrypted || peers[peer.deviceId] !== conn ||
+            (peer.deviceId in held && !(conn.remoteManualConnect && conn.hasPinnedIdentity))) {
+            conn.close("inactive-selection")
+            return
+        }
+        conn.markReady()
+        if (!conn.isReady) return
+
+        held.remove(peer.deviceId)
+        peer.isPaired = conn.isAuthenticated
+        val entry = known.getOrPut(peer.deviceId) { peer }
+        entry.name = peer.name
+        if (entry.ipAddress == null) entry.ipAddress = peer.ipAddress
+        entry.isPaired = peer.isPaired
+        if (entry.ipAddress == peer.ipAddress) endpointSeen[peer.deviceId] = SystemClock.elapsedRealtime()
+        connecting[peer.deviceId]?.ready?.complete(true)
+        if (conn.isAuthenticated) {
+            pending.remove(socket)
+            cancelRetryLocked(peer.deviceId)
+            pruneStaleDuplicates(peer)
+        }
+        refreshStateLocked(peer.deviceId)
+        if (conn.isAuthenticated) onPeerConnected?.invoke(entry)
+        onDevicesChanged?.invoke()
+    }
+
+    private fun sessionEnded(conn: PeerConnection): Unit = synchronized(pairingLock) {
+        invalidatePairing(conn)
+        val peer = conn.peer ?: return
+        if (!peers.remove(peer.deviceId, conn)) return
+        // A live authenticated socket confirms the last endpoint even if UDP is blocked.
+        if (conn.wasAuthenticated && known[peer.deviceId]?.ipAddress == conn.remoteAddress)
+            endpointSeen[peer.deviceId] = SystemClock.elapsedRealtime()
+        refreshStateLocked(peer.deviceId)
+        if (!running) return
+        scheduleRetryLocked(peer.deviceId)
+        if (conn.wasAuthenticated) onPeerDisconnected?.invoke(peer)
+        onDevicesChanged?.invoke()
+    }
+
+    private fun refreshStateLocked(id: String) {
+        val entry = known[id] ?: return
+        val state = peers[id]?.let {
+            when {
+                it.state == ConnectionState.DISCONNECTED -> null
+                it.state == ConnectionState.ENCRYPTED && !it.isReady -> ConnectionState.HANDSHAKING
+                else -> it.state
+            }
+        }
+            ?: connecting[id]?.takeUnless { it.ready.isCompleted }?.let {
+                if (sockets[it.socket]?.state == ConnectionState.HANDSHAKING) ConnectionState.HANDSHAKING
+                else ConnectionState.CONNECTING
+            }
+            ?: if (id in retries) ConnectionState.RECONNECTING
+            else if (entry.state == ConnectionState.DISCOVERED) ConnectionState.DISCOVERED
+            else ConnectionState.DISCONNECTED
+        if (entry.state != state) {
+            log.d("Device transition (deviceId=$id, from=${entry.state}, to=$state)")
+            entry.state = state
+            if (running) onDevicesChanged?.invoke()
+        }
+    }
+
+    private fun canRetryLocked(id: String): Boolean {
+        val seen = endpointSeen[id] ?: return false
+        return ConnectionPolicy.isSelector(self.deviceId, id) &&
+            ConnectionPolicy.canRetry(running, store.isPaired(id), id in held,
+                peers[id]?.isConnected == true, SystemClock.elapsedRealtime() - seen)
+    }
+
+    private fun scheduleRetryLocked(id: String) {
+        if (id in connecting || id in retries || !canRetryLocked(id)) return
+        val job = scope.launch {
+            var failures = 0
+            while (true) {
+                val backoff = ConnectionPolicy.retryDelayMs(failures, Random.nextDouble())
+                log.d("Reconnect scheduled (deviceId=$id, delayMs=$backoff, attempt=${failures + 1})")
+                delay(backoff)
+                val ready = synchronized(pairingLock) {
+                    val endpoint = known[id] ?: return@launch
+                    if (!canRetryLocked(id)) return@launch
+                    startDialLocked(endpoint, manual = false)
+                }
+                if (ready.await()) return@launch
+                failures++
+            }
+        }
+        retries[id] = job
+        job.invokeOnCompletion {
+            synchronized(pairingLock) {
+                if (retries[id] === job) {
+                    retries.remove(id)
+                    refreshStateLocked(id)
+                }
+            }
+        }
+        refreshStateLocked(id)
+    }
+
+    private fun cancelRetryLocked(id: String) { retries.remove(id)?.cancel() }
 
     private fun onIncoming(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
         if (!isCurrentSession(conn, peer)) return
         when (packet.type) {
             PacketType.PAIR_REQUEST, PacketType.PAIR_COMMIT, PacketType.PAIR_NONCE,
             PacketType.PAIR_RESPONSE, PacketType.PAIR_FINALIZE, PacketType.PAIR_CANCEL -> handlePairingPacket(conn, peer, packet)
-            PacketType.DISCONNECT -> {
-                invalidatePairing(conn)
-                log.i("${peer.name} disconnected")
-                suppressReconnect.add(peer.deviceId)
-                if (!peers.remove(peer.deviceId, conn)) return
-                conn.revokeVideo()
-                onPeerDisconnected?.invoke(peer)
-                onDevicesChanged?.invoke()
-                conn.close()
-            }
-            PacketType.UNPAIR -> {
-                synchronized(pairingLock) {
-                    if (!conn.isAuthenticated || !isCurrentSession(conn, peer)) {
-                        log.w("Rejected unpair from an unauthenticated session")
-                        return
-                    }
-                    if (!peers.remove(peer.deviceId, conn)) return
-                    conn.revokeVideo()
-                    suppressReconnect.add(peer.deviceId)
+            PacketType.DISCONNECT, PacketType.UNPAIR -> synchronized(pairingLock) {
+                if (!isCurrentSession(conn, peer)) return
+                val unpair = packet.type == PacketType.UNPAIR
+                if (unpair && !conn.isAuthenticated) return
+                // An unpaired peer can end its own session without setting an offline hold.
+                if (conn.isAuthenticated) holdLocked(peer.deviceId, conn)
+                if (unpair) {
                     store.removePaired(peer.deviceId)
                     peer.isPaired = false
+                    known[peer.deviceId]?.isPaired = false
                 }
-                log.i("${peer.name} asked to unpair")
-                onPeerDisconnected?.invoke(peer)
-                onDevicesChanged?.invoke()
-                conn.close()
+                invalidatePairing(conn)
+                conn.close(if (unpair) "remote-unpair" else "remote-disconnect")
             }
-            else -> {
-                if (!conn.isAuthenticated) {
-                    log.w("Dropped ${packet.type} from an unauthenticated session")
-                    return
-                }
-                onPacket?.invoke(peer, packet, conn.video)
-            }
+            else -> if (conn.isAuthenticated && isCurrentSession(conn, peer)) onPacket?.invoke(peer, packet, conn)
         }
     }
 
@@ -282,7 +410,7 @@ class ConduitNode(private val store: AppStore) {
                 false
             }
         }
-        if (paired) notifyPaired(peer)
+        if (paired) notifyPaired(conn, peer)
     }
 
     // All pairing transitions and trust writes are serialized under pairingLock.
@@ -348,7 +476,7 @@ class ConduitNode(private val store: AppStore) {
                     if (pairing !== attempt || !isCurrentSession(attempt.connection, peer)) return@launch
                     applyPairingUpdate(attempt, peer, attempt.transaction.respond(accepted, SystemClock.elapsedRealtime()))
                 }
-                if (paired) notifyPaired(peer)
+                if (paired) notifyPaired(attempt.connection, peer)
             }
         }
         val handler = onPairingRequest
@@ -367,7 +495,7 @@ class ConduitNode(private val store: AppStore) {
     }
 
     private fun isCurrentSession(conn: PeerConnection, peer: DeviceInfo) =
-        conn.isEncrypted && peers[peer.deviceId] === conn
+        conn.isReady && peers[peer.deviceId] === conn
 
     private fun trustPeer(conn: PeerConnection, peer: DeviceInfo): Boolean {
         if (!isCurrentSession(conn, peer)) return false
@@ -377,11 +505,18 @@ class ConduitNode(private val store: AppStore) {
             return false
         }
         peer.isPaired = true
+        conn.markAuthenticated()
+        known[peer.deviceId]?.isPaired = true
+        sockets.entries.firstOrNull { it.value === conn }?.let { pending.remove(it.key) }
+        cancelRetryLocked(peer.deviceId)
+        refreshStateLocked(peer.deviceId)
         return true
     }
 
-    private fun notifyPaired(peer: DeviceInfo) {
+    private fun notifyPaired(conn: PeerConnection, peer: DeviceInfo): Unit = synchronized(pairingLock) {
+        if (!running || !isCurrentSession(conn, peer) || !conn.isAuthenticated) return
         pruneStaleDuplicates(peer)
+        onPeerConnected?.invoke(peer)
         onDevicesChanged?.invoke()
     }
 
@@ -401,7 +536,7 @@ class ConduitNode(private val store: AppStore) {
         if (stale.isEmpty()) return
         for (d in stale) {
             known.remove(d.deviceId)
-            suppressReconnect.remove(d.deviceId)
+            endpointSeen.remove(d.deviceId)
             log.i("Pruned stale duplicate ${d.name} (${d.deviceId}), superseded by ${live.name}")
         }
         onDevicesChanged?.invoke()
@@ -424,7 +559,10 @@ class ConduitNode(private val store: AppStore) {
 
     // ---- Sending --------------------------------------------------------------
 
-    fun isConnected(deviceId: String) = peers.containsKey(deviceId)
+    fun isConnected(deviceId: String) = peers[deviceId]?.isAuthenticated == true
+
+    internal fun authenticatedSessionFor(deviceId: String): PeerConnection? =
+        peers[deviceId]?.takeIf { it.isAuthenticated }
 
     /** The address of the live authenticated peer for opening feature side channels. */
     fun ipFor(deviceId: String): String? = peers[deviceId]?.takeIf { it.isAuthenticated }?.remoteAddress
@@ -439,63 +577,56 @@ class ConduitNode(private val store: AppStore) {
         val conn = peers[request.session.deviceId] ?: return false
         if (conn.video !== request.session) return false
         packet.body.put("streamId", request.streamId)
-        conn.send(packet)
-        return true
+        return conn.send(packet)
     }
 
-    /**
-     * Drop the live session with a device and stop auto-reconnecting to it until the user
-     * explicitly connects again (or the app restarts).
-     */
-    fun disconnect(deviceId: String) {
-        suppressReconnect.add(deviceId)
-        // Drop the peer from the connected set immediately so the UI flips to "offline"
-        // right away, then send the farewell + close the socket in the background.
-        val conn = synchronized(pairingLock) {
-            peers.remove(deviceId)?.also(::invalidatePairing)
+    private fun holdLocked(id: String, keep: PeerConnection?) {
+        held.add(id)
+        cancelRetryLocked(id)
+        cancelDialLocked(id, keep)
+    }
+
+    private fun cancelDialLocked(id: String, keep: PeerConnection?) {
+        connecting.remove(id)?.let { dial ->
+            dial.ready.complete(false)
+            if (keep == null || sockets[dial.socket] !== keep) {
+                sockets[dial.socket]?.close("dial-cancelled")
+                runCatching { dial.socket.close() }
+            }
         }
-        if (conn != null) {
-            conn.revokeVideo()
-            log.i("Disconnecting from $deviceId (manual)")
-            known[deviceId]?.let { onPeerDisconnected?.invoke(it) }
+    }
+
+    fun disconnect(deviceId: String) = leave(deviceId, forget = false)
+    fun forget(deviceId: String) = leave(deviceId, forget = true)
+
+    private fun leave(id: String, forget: Boolean) {
+        synchronized(pairingLock) {
+            val conn = peers[id]
+            holdLocked(id, conn)
+            if (conn != null) {
+                invalidatePairing(conn)
+                if (conn.isAuthenticated) {
+                    conn.closeWith(Packet.create(if (forget) PacketType.UNPAIR else PacketType.DISCONNECT),
+                        if (forget) "forgotten" else "manual-disconnect")
+                } else if (conn.isConnected) {
+                    conn.close("left-unauthenticated-session")
+                }
+            }
+            if (forget) {
+                store.removePaired(id)
+                known.remove(id)
+                endpointSeen.remove(id)
+            }
+            refreshStateLocked(id)
             onDevicesChanged?.invoke()
-            // Tell the peer so it also stops auto-reconnecting, then close.
-            conn.closeWith(Packet.create(PacketType.DISCONNECT))
         }
-    }
-
-    /**
-     * Forget a device completely: drop any live session, delete the stored pairing, and remove
-     * it from the device list. Clears out stale entries (e.g. a peer reinstalled under a new
-     * identity, leaving the old one orphaned).
-     */
-    fun forget(deviceId: String) {
-        val (conn, authenticated) = synchronized(pairingLock) {
-            val session = peers.remove(deviceId)?.also(::invalidatePairing)
-            val wasAuthenticated = session?.isAuthenticated == true
-            session?.revokeVideo()
-            store.removePaired(deviceId)
-            session to wasAuthenticated
-        }
-        val dev = known[deviceId]
-        known.remove(deviceId)
-        suppressReconnect.remove(deviceId)
-        // Send the unpair as the final flushed packet so the peer reliably forgets us too and
-        // doesn't keep the pairing and immediately try to reconnect/re-pair (mismatched limbo).
-        if (conn != null) {
-            dev?.let { onPeerDisconnected?.invoke(it) }
-            if (authenticated) conn.closeWith(Packet.create(PacketType.UNPAIR)) else conn.close()
-        }
-        log.i("Forgot device $deviceId")
-        onDevicesChanged?.invoke()
     }
 
     fun sendTo(deviceId: String, packet: Packet): Boolean {
         val conn = peers[deviceId]
         if (conn != null) {
             if (packet.type != PacketType.PING && packet.type != PacketType.PONG && !conn.isAuthenticated) return false
-            conn.send(packet)
-            return true
+            return conn.send(packet)
         }
         log.d("No active connection to $deviceId; dropping ${packet.type}")
         return false
@@ -503,21 +634,24 @@ class ConduitNode(private val store: AppStore) {
 
     fun broadcast(packet: Packet) = peers.keys.forEach { sendTo(it, packet) }
 
-    private suspend fun heartbeatLoop() {
-        while (scope.isActive) {
-            delay(15_000)
-            peers.keys.forEach { sendTo(it, Packet.create(PacketType.PING)) }
-        }
-    }
-
-    fun stop() {
-        scope.cancel()
-        synchronized(pairingLock) {
-            pairing?.let(::endPairing)
-            peers.values.forEach { it.close() }
-        }
-        discovery.stop()
+    fun stop(): Job = synchronized(pairingLock) {
+        val job = scope.coroutineContext.job
+        if (!job.isActive) return job
+        running = false
         runCatching { serverSocket?.close() }
+        discovery.stop()
+        pairing?.let(::endPairing)
+        for ((socket, conn) in sockets) {
+            conn?.close("shutdown")
+            runCatching { socket.close() }
+        }
+        sockets.clear()
+        pending.clear()
+        peers.clear()
+        connecting.values.forEach { it.ready.complete(false) }
+        connecting.clear()
+        scope.cancel()
         log.i("Conduit node stopped")
+        job
     }
 }

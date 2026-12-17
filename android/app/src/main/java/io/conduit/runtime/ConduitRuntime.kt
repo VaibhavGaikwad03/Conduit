@@ -1,6 +1,7 @@
 package io.conduit.runtime
 
 import io.conduit.features.FileFeature
+import io.conduit.model.ConnectionState
 import io.conduit.model.DeviceInfo
 import io.conduit.network.ConduitNode
 import io.conduit.network.PairingPrompt
@@ -166,9 +167,10 @@ object ConduitRuntime {
     }
 
     fun refreshDevices() {
-        val n = node ?: return
-        devices.value = n.knownDevices.sortedByDescending { it.lastSeen }
-        val connected = n.knownDevices.filter { n.isConnected(it.deviceId) }.map { it.deviceId }.toSet()
+        val current = node?.knownDevices.orEmpty()
+        devices.value = current.sortedByDescending { it.lastSeen }
+        val connected = current.filter { it.state == ConnectionState.AUTHENTICATED }
+            .map { it.deviceId }.toSet()
         connectedIds.value = connected
         connectedCount.value = connected.size
     }

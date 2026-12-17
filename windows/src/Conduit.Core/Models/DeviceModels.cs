@@ -13,8 +13,10 @@ public enum ConnectionState
     Discovered,
     Connecting,
     Handshaking,
-    Connected,
-    Paired
+    Encrypted,
+    Authenticated,
+    Disconnecting,
+    Reconnecting
 }
 
 /// <summary>A device seen on the network (from a discovery beacon or an active connection).</summary>
@@ -32,6 +34,8 @@ public sealed class DeviceInfo
 
     public ConnectionState State { get; set; } = ConnectionState.Discovered;
     public bool IsPaired { get; set; }
+
+    internal DeviceInfo Snapshot() => (DeviceInfo)MemberwiseClone();
 
     public override string ToString() => $"{Name} ({Type}, {DeviceId[..Math.Min(8, DeviceId.Length)]})";
 }

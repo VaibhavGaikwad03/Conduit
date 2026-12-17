@@ -51,17 +51,22 @@ class ConduitService : Service() {
         node.onPeerConnected = { peer ->
             ConduitRuntime.lastEvent.value = "Connected: ${peer.name}"
             hub.pushStatus()
-            ConduitRuntime.refreshDevices()
         }
         node.onPeerDisconnected = { peer ->
             ConduitRuntime.lastEvent.value = "Disconnected: ${peer.name}"
-            ConduitRuntime.refreshDevices()
         }
         node.onPairingRequest = ConduitRuntime::requestPairing
 
         ConduitRuntime.node = node
         ConduitRuntime.files = hub.files
-        node.start()
+        try {
+            node.start()
+        } catch (e: java.io.IOException) {
+            log.w("Could not start networking (errorType=${e.javaClass.simpleName})")
+            ConduitRuntime.lastEvent.value = "Could not start Conduit networking"
+            stopSelf()
+            return
+        }
         hub.start()
 
         instance = this
@@ -124,10 +129,11 @@ class ConduitService : Service() {
 
     override fun onDestroy() {
         instance = null
-        if (::hub.isInitialized) hub.stop()
         if (::node.isInitialized) node.stop()
+        if (::hub.isInitialized) hub.stop()
         ConduitRuntime.node = null
         ConduitRuntime.files = null
+        ConduitRuntime.refreshDevices()
         multicastLock?.let { if (it.isHeld) it.release() }
         log.i("Conduit service stopped")
         super.onDestroy()

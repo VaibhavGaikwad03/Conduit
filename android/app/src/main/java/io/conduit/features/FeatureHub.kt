@@ -6,8 +6,8 @@ import android.net.Uri
 import io.conduit.logging.ConduitLog
 import io.conduit.model.DeviceInfo
 import io.conduit.network.ConduitNode
+import io.conduit.network.PeerConnection
 import io.conduit.network.VideoKind
-import io.conduit.network.VideoSession
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import io.conduit.runtime.BrowseEntryUi
@@ -17,9 +17,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Routes every incoming packet to the right Android feature and exposes helpers the
@@ -43,7 +45,7 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
 
     // Searches we're serving for the peer run off the read loop so a cancel can abort them mid-walk.
     private val searchScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val cancelledSearches = ConcurrentHashMap.newKeySet<String>()
+    private val searches = ConcurrentHashMap<Pair<PeerConnection, String>, AtomicBoolean>()
 
     fun start() {
         node.onPacket = ::handle
@@ -62,6 +64,8 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
     }
 
     fun stop() {
+        node.onPacket = null
+        searchScope.cancel()
         battery.stop()
         status.stop()
         mediaState.stop()
@@ -71,7 +75,8 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
         fileStream.stop()
     }
 
-    private fun handle(peer: DeviceInfo, packet: Packet, video: VideoSession?) {
+    private fun handle(peer: DeviceInfo, packet: Packet, session: PeerConnection) {
+        val video = session.video
         try {
             when (packet.type) {
                 PacketType.CLIPBOARD -> clipboard.setFromRemote(packet.getString("content") ?: "")
@@ -81,13 +86,13 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
                     // A stream offer means the bytes arrive over the raw fast port, not as chunks here.
                     if (packet.getBool("stream")) {
                         fileStream.registerIncoming(
-                            packet.getString("transferId") ?: "", peer.deviceId,
+                            packet.getString("transferId") ?: "", session,
                             packet.getString("name") ?: "conduit-file", packet.getLong("size"),
                         )
                     } else {
-                        files.handle(packet)
+                        files.handle(packet, session)
                     }
-                PacketType.FILE_CHUNK, PacketType.FILE_COMPLETE -> files.handle(packet)
+                PacketType.FILE_CHUNK, PacketType.FILE_COMPLETE -> files.handle(packet, session)
                 PacketType.NOTIFICATION_ACTION -> ConduitNotificationListener.instance?.handleAction(packet)
                 PacketType.SMS_SEND -> sms.send(packet.getString("address") ?: "", packet.getString("body") ?: "")
                 PacketType.SMS_LIST -> sms.sendThreadList()
@@ -106,15 +111,15 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
                 }
                 PacketType.SCREEN_STOP -> screen.stop(video, packet)
                 PacketType.INPUT -> handleInput(packet)
-                PacketType.FILE_SEARCH -> handleFileSearch(peer, packet)
+                PacketType.FILE_SEARCH -> handleFileSearch(session, packet)
                 PacketType.FILE_SEARCH_RESULT -> handleFileSearchResult(peer, packet)
-                PacketType.FILE_SEARCH_CANCEL -> handleFileSearchCancel(packet)
+                PacketType.FILE_SEARCH_CANCEL -> handleFileSearchCancel(session, packet)
                 PacketType.FILE_REQUEST -> {
                     val uri = fileSearch.resolve(packet.getString("id") ?: "")
-                    if (uri != null) files.sendFile(peer.deviceId, uri)
+                    if (uri != null) files.sendFile(session, uri)
                     else log.w("file-request for unknown id ignored")
                 }
-                PacketType.DIR_LIST -> handleDirList(peer, packet)
+                PacketType.DIR_LIST -> handleDirList(session, packet)
                 PacketType.DIR_LIST_RESULT -> handleDirListResult(packet)
                 PacketType.OPEN_LINK -> openLink(packet.getString("url") ?: "")
                 else -> log.d("Unhandled packet type ${packet.type}")
@@ -171,14 +176,16 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
     }
 
     /** Peer asked us to search our files: run it off the read loop and reply with the matches. */
-    private fun handleFileSearch(peer: DeviceInfo, packet: Packet) {
+    private fun handleFileSearch(session: PeerConnection, packet: Packet) {
         val requestId = packet.getString("requestId") ?: ""
         val query = packet.getString("query") ?: ""
-        cancelledSearches.remove(requestId) // clear any stale flag before starting
-        searchScope.launch {
-            val (results, truncated) = fileSearch.search(query) { cancelledSearches.contains(requestId) }
-            if (cancelledSearches.remove(requestId)) return@launch // stopped by the peer — don't reply
-            node.sendTo(peer.deviceId, Packet.create(PacketType.FILE_SEARCH_RESULT) {
+        val id = session to requestId
+        val cancelled = AtomicBoolean()
+        if (searches.putIfAbsent(id, cancelled) != null) return
+        val job = searchScope.launch {
+            val (results, truncated) = fileSearch.search(query) { session.closed.isCompleted || cancelled.get() }
+            if (cancelled.get() || !session.isAuthenticated) return@launch
+            session.send(Packet.create(PacketType.FILE_SEARCH_RESULT) {
                 put("requestId", requestId)
                 put("truncated", truncated)
                 put("results", JSONArray().apply {
@@ -191,24 +198,27 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
                 })
             })
         }
+        job.invokeOnCompletion { searches.remove(id, cancelled) }
     }
 
     /** Peer asked us to stop a search it started — abort the matching in-flight walk. */
-    private fun handleFileSearchCancel(packet: Packet) {
+    private fun handleFileSearchCancel(session: PeerConnection, packet: Packet) {
         val requestId = packet.getString("requestId") ?: ""
-        if (requestId.isNotEmpty()) {
-            cancelledSearches.add(requestId)
+        searches[session to requestId]?.let {
+            it.set(true)
             log.i("File search $requestId cancelled by peer")
         }
     }
 
     /** Peer asked us to list a folder — walk it off the read loop and reply with the entries. */
-    private fun handleDirList(peer: DeviceInfo, packet: Packet) {
+    private fun handleDirList(session: PeerConnection, packet: Packet) {
         val requestId = packet.getString("requestId") ?: ""
         val token = packet.getString("token") ?: ""
         searchScope.launch {
+            if (!session.isAuthenticated) return@launch
             val listing = fileSearch.listDir(token)
-            node.sendTo(peer.deviceId, Packet.create(PacketType.DIR_LIST_RESULT) {
+            if (!session.isAuthenticated) return@launch
+            session.send(Packet.create(PacketType.DIR_LIST_RESULT) {
                 put("requestId", requestId)
                 put("token", token)
                 put("name", listing.name)

@@ -5,9 +5,6 @@ import io.conduit.model.DeviceInfo
 import io.conduit.model.DeviceType
 import io.conduit.model.Ports
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -25,16 +22,21 @@ import java.net.NetworkInterface
 class DeviceDiscovery(
     private val self: DeviceInfo,
     private val onBeacon: (DeviceInfo) -> Unit,
+    private val scope: CoroutineScope,
 ) {
     private val log = ConduitLog.tag("Discovery")
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var socket: DatagramSocket? = null
 
     fun start() {
-        val sock = DatagramSocket(null).apply {
-            reuseAddress = true
-            broadcast = true
-            bind(InetSocketAddress(Ports.UDP))
+        if (socket != null) return
+        val sock = DatagramSocket(null)
+        try {
+            sock.reuseAddress = true
+            sock.broadcast = true
+            sock.bind(InetSocketAddress(Ports.UDP))
+        } catch (e: Exception) {
+            sock.close()
+            throw e
         }
         socket = sock
         scope.launch { listenLoop(sock) }
@@ -49,8 +51,7 @@ class DeviceDiscovery(
         }
     }
 
-    fun announce(sock: DatagramSocket? = socket) {
-        sock ?: return
+    private fun announce(sock: DatagramSocket) {
         try {
             val beacon = JSONObject().apply {
                 put("conduit", 1)
@@ -93,15 +94,17 @@ class DeviceDiscovery(
         return targets.toList()
     }
 
-    private fun listenLoop(sock: DatagramSocket) {
+    private suspend fun listenLoop(sock: DatagramSocket) {
         val buf = ByteArray(2048)
-        while (scope.isActive) {
+        while (scope.isActive && !sock.isClosed) {
             try {
                 val packet = DatagramPacket(buf, buf.size)
                 sock.receive(packet)
                 handleBeacon(String(packet.data, 0, packet.length), packet.address.hostAddress)
             } catch (e: Exception) {
-                if (scope.isActive) log.w(e, "Error receiving beacon")
+                if (!scope.isActive || sock.isClosed) return
+                log.w(e, "Error receiving beacon")
+                delay(500)
             }
         }
     }
@@ -128,8 +131,8 @@ class DeviceDiscovery(
     }
 
     fun stop() {
-        scope.cancel()
         socket?.close()
+        socket = null
         log.i("Discovery stopped")
     }
 }

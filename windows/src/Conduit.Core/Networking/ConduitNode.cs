@@ -10,11 +10,12 @@ using Serilog;
 
 namespace Conduit.Core.Networking;
 
-public sealed class PacketEventArgs(DeviceInfo peer, Packet packet, VideoSession? video) : EventArgs
+public sealed class PacketEventArgs(DeviceInfo peer, Packet packet, PeerConnection session) : EventArgs
 {
     public DeviceInfo Peer { get; } = peer;
     public Packet Packet { get; } = packet;
-    public VideoSession? Video { get; } = video;
+    public PeerConnection Session { get; } = session;
+    public VideoSession? Video { get; } = session.Video;
 }
 
 public sealed class PairingRequestEventArgs(DeviceInfo peer, string code, Action<bool> respond,
@@ -52,19 +53,39 @@ public sealed class ConduitNode : IAsyncDisposable
         public CancellationTokenSource Closed { get; } = new();
     }
 
-    // Devices the user manually disconnected: don't auto-reconnect until they reconnect.
-    private readonly ConcurrentDictionary<string, byte> _suppressReconnect = new();
-
-    // Devices with an outbound dial already in flight — stops a second beacon from
-    // opening a duplicate connection before the first has finished its handshake.
-    private readonly ConcurrentDictionary<string, TaskCompletionSource> _connecting = new();
-
+    // The pairing lock also serializes peer ownership, dials, and reconnect policy.
+    private readonly HashSet<string> _held = [];
+    private readonly Dictionary<string, Dial> _connecting = [];
+    private readonly Dictionary<string, Retry> _retries = [];
+    private readonly Dictionary<string, long> _endpointSeen = [];
+    private readonly Dictionary<TcpClient, PeerConnection?> _sockets = [];
+    private readonly HashSet<TcpClient> _pending = [];
+    private readonly HashSet<Task> _workers = [];
+    private readonly CancellationTokenSource _cts = new();
+    private readonly TimeProvider _clock;
+    private readonly int _port;
+    private readonly bool _useDiscovery;
     private TcpListener? _listener;
-    private CancellationTokenSource? _cts;
-    private Task? _acceptTask;
-    private Task? _heartbeatTask;
+    private Task? _shutdown;
+    private bool _running;
 
-    public IReadOnlyCollection<DeviceInfo> KnownDevices => _known.Values.ToList();
+    private sealed record Dial(TcpClient Client, bool Manual)
+    {
+        public TaskCompletionSource<bool> Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class Retry
+    {
+        public CancellationTokenSource Cancel { get; } = new();
+    }
+
+    public IReadOnlyCollection<DeviceInfo> KnownDevices
+    {
+        get
+        {
+            lock (_pairingLock) return _known.Values.Select(device => device.Snapshot()).ToArray();
+        }
+    }
     public DeviceInfo Self => _self;
 
     public event EventHandler? DevicesChanged;
@@ -73,8 +94,13 @@ public sealed class ConduitNode : IAsyncDisposable
     public event EventHandler<PacketEventArgs>? PacketReceived;
     public event EventHandler<PairingRequestEventArgs>? PairingRequested;
 
-    public ConduitNode(AppStore store)
+    public ConduitNode(AppStore store) : this(store, ConduitPorts.Tcp, TimeProvider.System, true) {}
+
+    internal ConduitNode(AppStore store, int port, TimeProvider clock, bool useDiscovery)
     {
+        _port = port;
+        _clock = clock;
+        _useDiscovery = useDiscovery;
         _store = store;
         _crypto = store.Identity;
 
@@ -83,178 +109,383 @@ public sealed class ConduitNode : IAsyncDisposable
             DeviceId = store.Config.DeviceId,
             Name = store.Config.DeviceName,
             Type = DeviceType.Windows,
-            TcpPort = ConduitPorts.Tcp
+            TcpPort = port
         };
         _discovery = new DeviceDiscovery(_self);
         _discovery.BeaconReceived += OnBeaconReceived;
     }
 
-    public async Task StartAsync()
+    public Task StartAsync()
     {
-        _cts = new CancellationTokenSource();
+        lock (_pairingLock)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            if (_running) return Task.CompletedTask;
 
-        // Surface remembered peers up front (as offline) so the user can see and manage
-        // them before any beacon arrives — including stale ones left by a peer reinstall.
-        foreach (var p in _store.Config.PairedDevices)
-            _known.TryAdd(p.DeviceId, new DeviceInfo
+            foreach (var p in _store.Config.PairedDevices)
+                _known.TryAdd(p.DeviceId, new DeviceInfo
+                {
+                    DeviceId = p.DeviceId, Name = p.Name, Type = p.Type, IsPaired = true,
+                    State = ConnectionState.Disconnected
+                });
+
+            var listener = new TcpListener(IPAddress.Any, _port);
+            try
             {
-                DeviceId = p.DeviceId, Name = p.Name, Type = p.Type, IsPaired = true
-            });
-
-        _listener = new TcpListener(IPAddress.Any, ConduitPorts.Tcp);
-        _listener.Start();
-        _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
-
-        _discovery.Start();
-        await _discovery.AnnounceAsync().ConfigureAwait(false);
-
-        _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(_cts.Token));
-        _log.Information("Conduit node '{Name}' started on TCP {Port}", _self.Name, ConduitPorts.Tcp);
+                listener.Start();
+                _self.TcpPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+                if (_useDiscovery) _discovery.Start();
+            }
+            catch
+            {
+                listener.Stop();
+                throw;
+            }
+            _listener = listener;
+            _running = true;
+            TrackLocked(() => AcceptLoopAsync(listener));
+        }
+        _log.Information("Conduit node {DeviceId} started on TCP {Port}", _self.DeviceId, _self.TcpPort);
+        return Task.CompletedTask;
     }
 
-    // ---- Incoming connections -------------------------------------------------
-
-    private async Task AcceptLoopAsync(CancellationToken ct)
+    private void TrackLocked(Func<Task> work)
     {
-        while (!ct.IsCancellationRequested)
+        TrackLocked(Task.Run(work));
+    }
+
+    private void TrackLocked(Task task)
+    {
+        _workers.Add(task);
+        _ = task.ContinueWith(finished =>
+        {
+            lock (_pairingLock) _workers.Remove(finished);
+            if (finished.Exception is { } ex)
+                _log.Warning("Node worker failed ({ErrorType})", ex.GetBaseException().GetType().Name);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private async Task AcceptLoopAsync(TcpListener listener)
+    {
+        while (!_cts.IsCancellationRequested)
         {
             try
             {
-                var client = await _listener!.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                _log.Debug("Incoming TCP from {Remote}", client.Client.RemoteEndPoint);
-                _ = HandleConnectionAsync(client, ct);
+                var client = await listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                lock (_pairingLock)
+                {
+                    if (OwnSocketLocked(client))
+                        StartSessionLocked(client, null, null);
+                    else
+                        client.Dispose();
+                }
             }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex)
+            catch (Exception) when (_cts.IsCancellationRequested) { return; }
+            catch (SocketException ex)
             {
-                _log.Warning(ex, "Accept loop error");
+                _log.Warning("TCP accept failed ({SocketError})", ex.SocketErrorCode);
+                try { await Task.Delay(500, _cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
             }
         }
     }
 
-    private async Task HandleConnectionAsync(TcpClient client, CancellationToken ct)
+    private bool OwnSocketLocked(TcpClient client)
     {
-        var conn = new PeerConnection(client, _crypto, _self, _store);
-        WireConnection(conn);
-        await conn.RunAsync(ct).ConfigureAwait(false);
+        if (!_running || _pending.Count >= ConnectionPolicy.PendingLimit) return false;
+        _sockets.Add(client, null);
+        _pending.Add(client);
+        return true;
     }
 
-    // ---- Outgoing connections (triggered by beacons) --------------------------
-
-    private void OnBeaconReceived(object? sender, BeaconEventArgs e)
+    private PeerConnection? StartSessionLocked(TcpClient client, string? id, Dial? dial)
     {
-        var device = e.Device;
-        device.IsPaired = _store.IsPaired(device.DeviceId);
-        bool isNew = !_known.ContainsKey(device.DeviceId);
-        _known.AddOrUpdate(device.DeviceId, device, (_, existing) =>
-        {
-            existing.Name = device.Name;
-            existing.IpAddress = device.IpAddress;
-            existing.TcpPort = device.TcpPort;
-            existing.LastSeen = DateTimeOffset.UtcNow;
-            // Refresh pairing status on the retained entry too, so forget/pair on the other
-            // side is reflected even when we only ever hear beacons from this peer.
-            existing.IsPaired = device.IsPaired;
-            return existing;
-        });
-
-        if (isNew)
-        {
-            _log.Information("Discovered {Device}", device);
-            DevicesChanged?.Invoke(this, EventArgs.Empty);
-        }
-
-        // Auto-connect to paired peers that aren't connected yet — unless the user
-        // manually disconnected this one. Only one side dials (the smaller DeviceId);
-        // the other only accepts. Both sides auto-dialing races to open two sockets at
-        // once and can "glare" — each keeps a different one and closes the other — which
-        // churns the session and breaks transfers. Explicit/pairing connects bypass this.
-        if (device.IsPaired && !_peers.ContainsKey(device.DeviceId) && device.IpAddress is not null
-            && !_suppressReconnect.ContainsKey(device.DeviceId)
-            && string.CompareOrdinal(_self.DeviceId, device.DeviceId) < 0)
-            _ = ConnectAsync(device);
-    }
-
-    public async Task ConnectAsync(DeviceInfo device)
-    {
-        // An explicit connect clears any manual-disconnect suppression.
-        _suppressReconnect.TryRemove(device.DeviceId, out _);
-        if (_peers.ContainsKey(device.DeviceId) || device.IpAddress is null) return;
-        // Pairing and discovery can share the same in-flight handshake.
-        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pending = _connecting.GetOrAdd(device.DeviceId, ready);
-        if (pending != ready)
-        {
-            await pending.Task.ConfigureAwait(false);
-            return;
-        }
-        var client = new TcpClient();
         try
         {
-            _log.Information("Connecting to {Device} @ {Ip}:{Port}", device, device.IpAddress, device.TcpPort);
-            var ct = _cts!.Token;
-            using var dialTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            dialTimeout.CancelAfter(TimeSpan.FromSeconds(5));
-            await client.ConnectAsync(device.IpAddress, device.TcpPort, dialTimeout.Token).ConfigureAwait(false);
-            var conn = new PeerConnection(client, _crypto, _self, _store, device.DeviceId);
-            WireConnection(conn);
-            _ = conn.RunAsync(ct);
-            await conn.HandshakeFinished.ConfigureAwait(false);
+            var conn = new PeerConnection(client, _crypto, _self, _store, id, dial?.Manual == true, _clock);
+            _sockets[client] = conn;
+            conn.ReserveSession = ReserveSession;
+            conn.Handshaked += (_, peer) => Activate(client, conn, peer);
+            conn.PacketReceived += (_, packet) => OnPacket(conn, packet);
+            conn.Disconnected += (_, _) => SessionEnded(conn);
+            TrackLocked(async () =>
+            {
+                try { await conn.RunAsync(_cts.Token).ConfigureAwait(false); }
+                finally
+                {
+                    lock (_pairingLock) ReleaseSocketLocked(client);
+                }
+            });
+            if (id is not null) RefreshStateLocked(id);
+            return conn;
         }
         catch (Exception ex)
         {
-            client.Dispose();
-            _log.Warning(ex, "Failed to connect to {Device}", device);
-        }
-        finally
-        {
-            _connecting.TryRemove(device.DeviceId, out _);
-            ready.TrySetResult();
+            _log.Debug("Could not open TCP session ({ErrorType})", ex.GetType().Name);
+            ReleaseSocketLocked(client);
+            return null;
         }
     }
 
-    private void WireConnection(PeerConnection conn)
+    private void ReleaseSocketLocked(TcpClient client)
     {
-        conn.Handshaked += (_, peer) =>
-        {
-            // A completed session means someone reconnected on purpose — allow auto-reconnect again.
-            _suppressReconnect.TryRemove(peer.DeviceId, out byte _);
-            peer.IsPaired = conn.IsAuthenticated;
+        _pending.Remove(client);
+        if (_sockets.Remove(client)) client.Dispose();
+    }
 
-            // Keep exactly one live session per peer. A burst of duplicate connections
-            // (both sides dialing, or several beacons before the first handshake lands)
-            // would otherwise let a single file's packets race across sockets and
-            // truncate session-based transfers. Adopt the first connection to arrive and
-            // drop any later duplicate — never the established one, which may be mid-transfer.
-            if (!_peers.TryAdd(peer.DeviceId, conn))
+    private long NowMs() => (long)_clock.GetElapsedTime(0, _clock.GetTimestamp()).TotalMilliseconds;
+
+    private void OnBeaconReceived(object? sender, BeaconEventArgs e) => ObserveEndpoint(e.Device);
+
+    internal void ObserveEndpoint(DeviceInfo device)
+    {
+        if (device.Protocol != ConduitPorts.ProtocolVersion || device.IpAddress is null ||
+            device.TcpPort is < 1 or > 65535 || device.DeviceId == _self.DeviceId) return;
+
+        bool changed;
+        lock (_pairingLock)
+        {
+            if (!_running) return;
+            var entry = _known.GetOrAdd(device.DeviceId, _ => new DeviceInfo
             {
-                _log.Information("Duplicate session with {Peer}; dropping the redundant connection", peer);
-                _ = conn.DisposeAsync();
+                DeviceId = device.DeviceId, Name = device.Name, Type = device.Type
+            });
+            changed = entry.IpAddress != device.IpAddress || entry.TcpPort != device.TcpPort;
+            if (!_peers.ContainsKey(device.DeviceId)) entry.Name = device.Name;
+            entry.IpAddress = device.IpAddress;
+            entry.TcpPort = device.TcpPort;
+            entry.LastSeen = DateTimeOffset.UtcNow;
+            entry.IsPaired = _store.IsPaired(device.DeviceId);
+            _endpointSeen[device.DeviceId] = NowMs();
+            ScheduleRetryLocked(device.DeviceId);
+        }
+        if (changed) DevicesChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    public Task ConnectAsync(DeviceInfo device)
+    {
+        lock (_pairingLock)
+        {
+            if (!_running) return Task.CompletedTask;
+            _held.Remove(device.DeviceId);
+            CancelRetryLocked(device.DeviceId);
+            if (!(_peers.TryGetValue(device.DeviceId, out var active) && active.IsReady) &&
+                _connecting.TryGetValue(device.DeviceId, out var pending) && !pending.Manual)
+                CancelDialLocked(device.DeviceId, null);
+            if (!_known.ContainsKey(device.DeviceId)) _known.TryAdd(device.DeviceId, device);
+            var endpoint = _known[device.DeviceId].IpAddress is not null ? _known[device.DeviceId] : device;
+            return StartDialLocked(endpoint, manual: true);
+        }
+    }
+
+    private Task<bool> StartDialLocked(DeviceInfo endpoint, bool manual)
+    {
+        string id = endpoint.DeviceId;
+        if (!_running || endpoint.IpAddress is not { } ip) return Task.FromResult(false);
+        if (_peers.TryGetValue(id, out var existing) && existing.IsReady) return Task.FromResult(true);
+        if (_connecting.TryGetValue(id, out var pending)) return pending.Ready.Task;
+        var client = new TcpClient();
+        if (!OwnSocketLocked(client))
+        {
+            client.Dispose();
+            return Task.FromResult(false);
+        }
+        var dial = new Dial(client, manual);
+        _connecting.Add(id, dial);
+        int port = endpoint.TcpPort;
+        RefreshStateLocked(id);
+        TrackLocked(() => DialAsync(id, ip, port, dial));
+        return dial.Ready.Task;
+    }
+
+    private async Task DialAsync(string id, string address, int port, Dial dial)
+    {
+        PeerConnection? conn = null;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            await dial.Client.ConnectAsync(address, port, timeout.Token).ConfigureAwait(false);
+            lock (_pairingLock)
+            {
+                if (!_running || !_connecting.TryGetValue(id, out var current) || current != dial) return;
+                conn = StartSessionLocked(dial.Client, id, dial);
+            }
+            if (conn is null) return;
+            await conn.HandshakeFinished.ConfigureAwait(false);
+            // In a crossed dial, the winning inbound handshake completes the same readiness signal.
+            if (conn.Duplicate && !_cts.IsCancellationRequested)
+                await dial.Ready.Task.WaitAsync(TimeSpan.FromSeconds(10), _cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (!_cts.IsCancellationRequested)
+                _log.Debug("Dial {DeviceId} failed ({ErrorType})", id, ex.GetType().Name);
+        }
+        finally
+        {
+            lock (_pairingLock)
+            {
+                if (conn is null) ReleaseSocketLocked(dial.Client);
+                if (_connecting.TryGetValue(id, out var current) && current == dial)
+                {
+                    _connecting.Remove(id);
+                    dial.Ready.TrySetResult(_peers.TryGetValue(id, out var active) && active.IsReady);
+                    RefreshStateLocked(id);
+                    ScheduleRetryLocked(id);
+                }
+            }
+        }
+    }
+
+    private bool ReserveSession(PeerConnection conn)
+    {
+        var peer = conn.Peer!;
+        lock (_pairingLock)
+        {
+            if (!_running || !conn.IsEncrypted ||
+                (_held.Contains(peer.DeviceId) && !(conn.RemoteManualConnect && conn.HasPinnedIdentity)))
+                return false;
+            if (_peers.TryGetValue(peer.DeviceId, out var existing) && existing.IsConnected)
+            {
+                conn.MarkDuplicate();
+                _log.Debug("Session rejected for {DeviceId} ({Reason})", peer.DeviceId, "duplicate");
+                return false;
+            }
+            _peers[peer.DeviceId] = conn;
+            RefreshStateLocked(peer.DeviceId);
+            return true;
+        }
+    }
+
+    private void Activate(TcpClient client, PeerConnection conn, DeviceInfo peer)
+    {
+        lock (_pairingLock)
+        {
+            if (!_running || !conn.IsEncrypted || !_peers.TryGetValue(peer.DeviceId, out var current) ||
+                current != conn || (_held.Contains(peer.DeviceId) && !(conn.RemoteManualConnect && conn.HasPinnedIdentity)))
+            {
+                conn.Close("inactive-selection");
                 return;
             }
+            conn.MarkReady();
+            if (!conn.IsReady) return;
 
-            _known[peer.DeviceId] = peer;
-            PruneStaleDuplicates(peer);
-            _log.Information("Peer connected: {Peer} (paired={Paired})", peer, peer.IsPaired);
-            PeerConnected?.Invoke(this, peer);
+            _held.Remove(peer.DeviceId);
+            peer.IsPaired = conn.IsAuthenticated;
+            var entry = _known.GetOrAdd(peer.DeviceId, _ => peer);
+            entry.Name = peer.Name;
+            if (entry.IpAddress is null) entry.IpAddress = peer.IpAddress;
+            entry.IsPaired = peer.IsPaired;
+            if (entry.IpAddress == peer.IpAddress) _endpointSeen[peer.DeviceId] = NowMs();
+            if (_connecting.TryGetValue(peer.DeviceId, out var dial)) dial.Ready.TrySetResult(true);
+            if (conn.IsAuthenticated)
+            {
+                _pending.Remove(client);
+                CancelRetryLocked(peer.DeviceId);
+                PruneStaleDuplicates(peer);
+            }
+            RefreshStateLocked(peer.DeviceId);
+            if (conn.IsAuthenticated) PeerConnected?.Invoke(this, entry);
             DevicesChanged?.Invoke(this, EventArgs.Empty);
-        };
-        conn.PacketReceived += (_, packet) => OnPacket(conn, packet);
-        conn.Disconnected += (_, _) =>
+        }
+    }
+
+    private void SessionEnded(PeerConnection conn)
+    {
+        lock (_pairingLock)
         {
             InvalidatePairing(conn);
-            if (conn.Peer is not { } p) return;
-
-            // Only the currently-registered connection owns the peer entry. A superseded
-            // duplicate that closes must not evict the live session or fire "disconnected".
-            bool wasCurrent = ((ICollection<KeyValuePair<string, PeerConnection>>)_peers)
-                .Remove(new KeyValuePair<string, PeerConnection>(p.DeviceId, conn));
-            if (!wasCurrent) return;
-
-            p.State = ConnectionState.Disconnected;
-            PeerDisconnected?.Invoke(this, p);
+            if (conn.Peer is not { } peer ||
+                !_peers.TryGetValue(peer.DeviceId, out var current) || current != conn) return;
+            _peers.TryRemove(peer.DeviceId, out _);
+            // A live authenticated socket confirms the last endpoint even if UDP is blocked.
+            if (conn.WasAuthenticated && _known.TryGetValue(peer.DeviceId, out var entry) &&
+                entry.IpAddress == conn.RemoteAddress)
+                _endpointSeen[peer.DeviceId] = NowMs();
+            RefreshStateLocked(peer.DeviceId);
+            if (!_running) return;
+            ScheduleRetryLocked(peer.DeviceId);
+            if (conn.WasAuthenticated) PeerDisconnected?.Invoke(this, peer);
             DevicesChanged?.Invoke(this, EventArgs.Empty);
-        };
+        }
+    }
+
+    private void RefreshStateLocked(string id)
+    {
+        if (!_known.TryGetValue(id, out var entry)) return;
+        ConnectionState next;
+        if (_peers.TryGetValue(id, out var conn) && conn.State != ConnectionState.Disconnected)
+            next = conn.State == ConnectionState.Encrypted && !conn.IsReady ? ConnectionState.Handshaking : conn.State;
+        else if (_connecting.TryGetValue(id, out var dial) && !dial.Ready.Task.IsCompleted)
+            next = _sockets.GetValueOrDefault(dial.Client)?.State is ConnectionState.Handshaking
+                ? ConnectionState.Handshaking : ConnectionState.Connecting;
+        else if (_retries.ContainsKey(id))
+            next = ConnectionState.Reconnecting;
+        else
+            next = entry.State == ConnectionState.Discovered ? entry.State : ConnectionState.Disconnected;
+        if (entry.State != next)
+        {
+            _log.Debug("Device {DeviceId}: {PreviousState} -> {State}", id, entry.State, next);
+            entry.State = next;
+            if (_running) DevicesChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private bool CanRetryLocked(string id) =>
+        ConnectionPolicy.IsSelector(_self.DeviceId, id) &&
+        _endpointSeen.TryGetValue(id, out long seen) &&
+        ConnectionPolicy.CanRetry(_running, _store.IsPaired(id), _held.Contains(id),
+            _peers.TryGetValue(id, out var active) && active.IsConnected, NowMs() - seen);
+
+    private void ScheduleRetryLocked(string id)
+    {
+        if (_connecting.ContainsKey(id) || _retries.ContainsKey(id) || !CanRetryLocked(id)) return;
+        var retry = new Retry();
+        _retries.Add(id, retry);
+        RefreshStateLocked(id);
+        TrackLocked(() => RetryAsync(id, retry));
+    }
+
+    private void CancelRetryLocked(string id)
+    {
+        if (_retries.Remove(id, out var retry)) retry.Cancel.Cancel();
+    }
+
+    private async Task RetryAsync(string id, Retry retry)
+    {
+        var ct = retry.Cancel.Token;
+        try
+        {
+            for (int failures = 0; ; failures++)
+            {
+                int backoff = ConnectionPolicy.RetryDelayMs(failures, Random.Shared.NextDouble());
+                _log.Debug("Reconnect scheduled for {DeviceId} in {DelayMs} ms (attempt {Attempt})",
+                    id, backoff, failures + 1);
+                await Task.Delay(TimeSpan.FromMilliseconds(backoff), _clock, ct).ConfigureAwait(false);
+                Task<bool> dial;
+                lock (_pairingLock)
+                {
+                    if (ct.IsCancellationRequested || !CanRetryLocked(id) ||
+                        !_known.TryGetValue(id, out var endpoint)) return;
+                    dial = StartDialLocked(endpoint, manual: false);
+                }
+                if (await dial.WaitAsync(ct).ConfigureAwait(false)) return;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally
+        {
+            lock (_pairingLock)
+            {
+                if (_retries.TryGetValue(id, out var current) && current == retry)
+                {
+                    _retries.Remove(id);
+                    RefreshStateLocked(id);
+                }
+                retry.Cancel.Dispose();
+            }
+        }
     }
 
     private void OnPacket(PeerConnection conn, Packet packet)
@@ -272,34 +503,27 @@ public sealed class ConduitNode : IAsyncDisposable
                 HandlePairingPacket(conn, peer, packet);
                 return;
             case PacketType.Disconnect:
-                InvalidatePairing(conn);
-                _log.Information("{Peer} disconnected", peer);
-                _suppressReconnect[peer.DeviceId] = 1;
-                _ = conn.DisposeAsync();
-                return;
             case PacketType.Unpair:
                 lock (_pairingLock)
                 {
-                    if (!conn.IsAuthenticated)
+                    if (!IsCurrentSession(conn, peer)) return;
+                    bool unpair = packet.Type == PacketType.Unpair;
+                    if (unpair && !conn.IsAuthenticated) return;
+                    // An unpaired peer can close its own session, but cannot set an offline hold.
+                    if (conn.IsAuthenticated) HoldLocked(peer.DeviceId, conn);
+                    if (unpair)
                     {
-                        _log.Warning("Rejected unpair from an unauthenticated session");
-                        return;
+                        _store.RemovePaired(peer.DeviceId);
+                        peer.IsPaired = false;
+                        if (_known.TryGetValue(peer.DeviceId, out var entry)) entry.IsPaired = false;
                     }
-                    _suppressReconnect[peer.DeviceId] = 1;
-                    _store.RemovePaired(peer.DeviceId);
-                    peer.IsPaired = false;
-                    _ = conn.DisposeAsync();
+                    InvalidatePairing(conn);
+                    conn.Close(unpair ? "remote-unpair" : "remote-disconnect");
                 }
-                _log.Information("{Peer} asked to unpair", peer);
-                DevicesChanged?.Invoke(this, EventArgs.Empty);
                 return;
             default:
-                if (!conn.IsAuthenticated)
-                {
-                    _log.Warning("Dropped {Type} from an unauthenticated session", packet.Type);
-                    return;
-                }
-                PacketReceived?.Invoke(this, new PacketEventArgs(peer, packet, conn.Video));
+                if (conn.IsAuthenticated && IsCurrentSession(conn, peer))
+                    PacketReceived?.Invoke(this, new PacketEventArgs(peer, packet, conn));
                 return;
         }
     }
@@ -333,7 +557,7 @@ public sealed class ConduitNode : IAsyncDisposable
                 _log.Debug("Ignored pairing message without a current transaction");
             }
         }
-        if (paired) NotifyPaired(peer);
+        if (paired) NotifyPaired(conn, peer);
     }
 
     // All pairing transitions and trust writes are serialized under _pairingLock.
@@ -354,7 +578,7 @@ public sealed class ConduitNode : IAsyncDisposable
         _pairingStarts.Enqueue(now);
         var attempt = new PairingAttempt(conn, new PairingTransaction(id, initiator, conn.PairingKey, now));
         _pairing = attempt;
-        _ = ExpirePairingAsync(attempt);
+        TrackLocked(() => ExpirePairingAsync(attempt));
         return attempt;
     }
 
@@ -398,7 +622,7 @@ public sealed class ConduitNode : IAsyncDisposable
             default:
                 Task<bool> sent = update.Reply is { } reply ? SendPairingAsync(conn, reply) : Task.FromResult(true);
                 if (update.Code is { } code)
-                    _ = Task.Run(async () =>
+                    TrackLocked(async () =>
                     {
                         if (await sent.ConfigureAwait(false) && !attempt.Closed.IsCancellationRequested)
                             ShowPairingPrompt(attempt, peer, code);
@@ -417,7 +641,7 @@ public sealed class ConduitNode : IAsyncDisposable
                 if (!ReferenceEquals(_pairing, attempt) || !IsCurrentSession(attempt.Connection, peer)) return;
                 paired = ApplyPairingUpdate(attempt, peer, attempt.Transaction.Respond(accepted, Environment.TickCount64));
             }
-            if (paired) NotifyPaired(peer);
+            if (paired) NotifyPaired(attempt.Connection, peer);
         }
 
         if (PairingRequested is { } handler)
@@ -426,7 +650,14 @@ public sealed class ConduitNode : IAsyncDisposable
             Respond(false);
     }
 
-    private async Task<bool> SendPairingAsync(PeerConnection conn, Packet packet, bool closeAfter = false)
+    private Task<bool> SendPairingAsync(PeerConnection conn, Packet packet, bool closeAfter = false)
+    {
+        var send = SendPairingFrameAsync(conn, packet, closeAfter);
+        TrackLocked(send);
+        return send;
+    }
+
+    private async Task<bool> SendPairingFrameAsync(PeerConnection conn, Packet packet, bool closeAfter)
     {
         try
         {
@@ -461,7 +692,7 @@ public sealed class ConduitNode : IAsyncDisposable
     }
 
     private bool IsCurrentSession(PeerConnection conn, DeviceInfo peer) =>
-        conn.IsEncrypted && _peers.TryGetValue(peer.DeviceId, out var current) && current == conn;
+        conn.IsReady && _peers.TryGetValue(peer.DeviceId, out var current) && current == conn;
 
     private bool TrustPeer(PeerConnection conn, DeviceInfo peer)
     {
@@ -476,13 +707,24 @@ public sealed class ConduitNode : IAsyncDisposable
             return false;
         }
         peer.IsPaired = true;
+        conn.MarkAuthenticated();
+        if (_known.TryGetValue(peer.DeviceId, out var entry)) entry.IsPaired = true;
+        var socket = _sockets.FirstOrDefault(pair => pair.Value == conn).Key;
+        if (socket is not null) _pending.Remove(socket);
+        CancelRetryLocked(peer.DeviceId);
+        RefreshStateLocked(peer.DeviceId);
         return true;
     }
 
-    private void NotifyPaired(DeviceInfo peer)
+    private void NotifyPaired(PeerConnection conn, DeviceInfo peer)
     {
-        PruneStaleDuplicates(peer);
-        DevicesChanged?.Invoke(this, EventArgs.Empty);
+        lock (_pairingLock)
+        {
+            if (!_running || !IsCurrentSession(conn, peer) || !conn.IsAuthenticated) return;
+            PruneStaleDuplicates(peer);
+            PeerConnected?.Invoke(this, peer);
+            DevicesChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
 
@@ -504,7 +746,7 @@ public sealed class ConduitNode : IAsyncDisposable
         foreach (var d in stale)
         {
             _known.TryRemove(d.DeviceId, out _);
-            _suppressReconnect.TryRemove(d.DeviceId, out _);
+            _endpointSeen.Remove(d.DeviceId);
             _log.Information("Pruned stale duplicate {Old}, superseded by {New}", d, live);
         }
         DevicesChanged?.Invoke(this, EventArgs.Empty);
@@ -536,7 +778,11 @@ public sealed class ConduitNode : IAsyncDisposable
 
     // ---- Sending --------------------------------------------------------------
 
-    public bool IsConnected(string deviceId) => _peers.ContainsKey(deviceId);
+    public bool IsConnected(string deviceId) =>
+        _peers.TryGetValue(deviceId, out var conn) && conn.IsAuthenticated;
+
+    public PeerConnection? AuthenticatedSessionFor(string deviceId) =>
+        _peers.TryGetValue(deviceId, out var conn) && conn.IsAuthenticated ? conn : null;
 
     /// <summary>The address of the live authenticated peer for opening feature side channels.</summary>
     public string? IpFor(string deviceId) =>
@@ -569,46 +815,66 @@ public sealed class ConduitNode : IAsyncDisposable
         }
     }
 
-    /// <summary>
-    /// Drop the live session with a device and stop auto-reconnecting to it until the user
-    /// explicitly connects again (or the app restarts).
-    /// </summary>
-    public async Task DisconnectAsync(string deviceId)
+    private void HoldLocked(string id, PeerConnection? keep)
     {
-        _suppressReconnect[deviceId] = 1;
-        if (_peers.TryGetValue(deviceId, out var conn))
+        _held.Add(id);
+        CancelRetryLocked(id);
+        CancelDialLocked(id, keep);
+    }
+
+    private void CancelDialLocked(string id, PeerConnection? keep)
+    {
+        if (_connecting.Remove(id, out var dial))
         {
-            conn.RevokeVideo();
-            InvalidatePairing(conn);
-            _log.Information("Disconnecting from {Id} (manual)", deviceId);
-            // Tell the peer so it also stops auto-reconnecting, then close.
-            try { await conn.SendAsync(Packet.Create(PacketType.Disconnect)).ConfigureAwait(false); }
-            catch (Exception ex) { _log.Debug(ex, "Could not send disconnect notice to {Id}", deviceId); }
-            await conn.DisposeAsync().ConfigureAwait(false);
+            dial.Ready.TrySetResult(false);
+            if (keep is null || _sockets.GetValueOrDefault(dial.Client) != keep)
+            {
+                _sockets.GetValueOrDefault(dial.Client)?.Close("dial-cancelled");
+                dial.Client.Dispose();
+            }
         }
     }
 
-    /// <summary>
-    /// Forget a device completely: drop any live session, delete the stored pairing, and remove
-    /// it from the device list. Used to clear out stale entries (e.g. a peer that was reinstalled
-    /// and now shows up under a new identity, leaving the old one orphaned).
-    /// </summary>
-    public async Task ForgetAsync(string deviceId)
+    public Task DisconnectAsync(string deviceId) => LeaveAsync(deviceId, forget: false);
+    public Task ForgetAsync(string deviceId) => LeaveAsync(deviceId, forget: true);
+
+    private Task LeaveAsync(string id, bool forget)
     {
-        // Tell the peer to forget us too, so it doesn't keep the pairing and immediately try to
-        // reconnect/re-pair, leaving the two sides in a mismatched paired/unpaired limbo.
-        if (_peers.TryGetValue(deviceId, out var conn) && conn.IsAuthenticated)
+        Task farewell = Task.CompletedTask;
+        lock (_pairingLock)
         {
-            conn.RevokeVideo();
-            try { await conn.SendAsync(Packet.Create(PacketType.Unpair)).ConfigureAwait(false); }
-            catch (Exception ex) { _log.Debug(ex, "Could not send unpair notice to {Id}", deviceId); }
+            _peers.TryGetValue(id, out var conn);
+            HoldLocked(id, conn);
+            bool authenticated = conn?.IsAuthenticated == true;
+            if (conn?.BeginDisconnect(forget ? "forgotten" : "manual-disconnect") == true)
+            {
+                InvalidatePairing(conn);
+                if (authenticated)
+                {
+                    var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    TrackLocked(async () =>
+                    {
+                        try
+                        {
+                            await conn.CloseWithAsync(Packet.Create(forget ? PacketType.Unpair : PacketType.Disconnect))
+                                .ConfigureAwait(false);
+                        }
+                        finally { finished.TrySetResult(); }
+                    });
+                    farewell = finished.Task;
+                }
+                else conn.Close("left-unauthenticated-session");
+            }
+            if (forget)
+            {
+                _store.RemovePaired(id);
+                _known.TryRemove(id, out _);
+                _endpointSeen.Remove(id);
+            }
+            RefreshStateLocked(id);
         }
-        await DisconnectAsync(deviceId).ConfigureAwait(false);
-        lock (_pairingLock) _store.RemovePaired(deviceId);
-        _known.TryRemove(deviceId, out _);
-        _suppressReconnect.TryRemove(deviceId, out _);
-        _log.Information("Forgot device {Id}", deviceId);
         DevicesChanged?.Invoke(this, EventArgs.Empty);
+        return farewell;
     }
 
     public async Task<bool> SendToAsync(string deviceId, Packet packet)
@@ -640,31 +906,30 @@ public sealed class ConduitNode : IAsyncDisposable
             await SendToAsync(id, packet).ConfigureAwait(false);
     }
 
-    // ---- Heartbeat ------------------------------------------------------------
-
-    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    public ValueTask DisposeAsync()
     {
-        while (!ct.IsCancellationRequested)
+        lock (_pairingLock)
         {
-            try { await Task.Delay(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { break; }
-
-            foreach (var id in _peers.Keys)
-                await SendToAsync(id, Packet.Create(PacketType.Ping)).ConfigureAwait(false);
+            if (_shutdown is not null) return new ValueTask(_shutdown);
+            _running = false;
+            _cts.Cancel();
+            _listener?.Stop();
+            foreach (var retry in _retries.Values) retry.Cancel.Cancel();
+            if (_pairing is { } attempt) EndPairing(attempt);
+            foreach (var (client, conn) in _sockets)
+            {
+                conn?.Close("shutdown");
+                client.Dispose();
+            }
+            Task[] workers = [.. _workers];
+            _shutdown = Task.Run(async () =>
+            {
+                await _discovery.DisposeAsync().ConfigureAwait(false);
+                try { await Task.WhenAll(workers).ConfigureAwait(false); }
+                finally { _cts.Dispose(); }
+                _log.Information("Conduit node stopped");
+            });
+            return new ValueTask(_shutdown);
         }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        _cts?.Cancel();
-        foreach (var conn in _peers.Values)
-        {
-            InvalidatePairing(conn);
-            await conn.DisposeAsync().ConfigureAwait(false);
-        }
-        _discovery.Dispose();
-        _listener?.Stop();
-        _cts?.Dispose();
-        _log.Information("Conduit node stopped");
     }
 }

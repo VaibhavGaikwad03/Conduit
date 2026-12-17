@@ -32,7 +32,7 @@ public sealed class FileTransferService
     private readonly ILogger _log = ConduitLog.For("FileTransfer");
     private readonly ConduitNode _node;
     private readonly string _downloadFolder;
-    private readonly ConcurrentDictionary<string, Incoming> _incoming = new();
+    private readonly ConcurrentDictionary<(CancellationToken Session, string Id), Incoming> _incoming = new();
 
     public event EventHandler<string>? FileReceived;       // full path
     public event EventHandler<TransferProgress>? Progress;  // live progress updates
@@ -50,6 +50,7 @@ public sealed class FileTransferService
         public required string Name;
         public required string Path;
         public required FileStream Stream;
+        public CancellationTokenRegistration Closed;
         public required long Size;
         public long Received;
         public int NextSeq;
@@ -59,13 +60,16 @@ public sealed class FileTransferService
 
     // ---- Sending --------------------------------------------------------------
 
-    public async Task SendFileAsync(string deviceId, string path)
+    public Task SendFileAsync(string deviceId, string path) =>
+        _node.AuthenticatedSessionFor(deviceId) is { } session ? SendFileAsync(session, path) : Task.CompletedTask;
+
+    internal async Task SendFileAsync(PeerConnection session, string path)
     {
         var info = new FileInfo(path);
         if (!info.Exists) { _log.Warning("File not found: {Path}", path); return; }
 
         string transferId = Guid.NewGuid().ToString("N");
-        _log.Information("Sending {Name} ({Size} bytes) to {Id}", info.Name, info.Length, deviceId);
+        _log.Information("Sending {Name} ({Size} bytes) to {Id}", info.Name, info.Length, session.Peer?.DeviceId);
 
         var progress = new TransferProgress
         {
@@ -75,7 +79,7 @@ public sealed class FileTransferService
 
         try
         {
-            await _node.SendToAsync(deviceId, Packet.Create(PacketType.FileOffer, b =>
+            await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileOffer, b =>
             {
                 b["transferId"] = transferId;
                 b["name"] = info.Name;
@@ -87,12 +91,12 @@ public sealed class FileTransferService
             await using var fs = File.OpenRead(path);
             var buffer = new byte[ChunkSize];
             int seq = 0, read, lastPercent = -1;
-            while ((read = await fs.ReadAsync(buffer)) > 0)
+            while ((read = await fs.ReadAsync(buffer, session.Closed)) > 0)
             {
                 sha.TransformBlock(buffer, 0, read, null, 0);
                 string b64 = Convert.ToBase64String(buffer, 0, read);
                 int thisSeq = seq++;
-                await _node.SendToAsync(deviceId, Packet.Create(PacketType.FileChunk, b =>
+                await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileChunk, b =>
                 {
                     b["transferId"] = transferId;
                     b["seq"] = thisSeq;
@@ -109,7 +113,7 @@ public sealed class FileTransferService
             sha.TransformFinalBlock([], 0, 0);
             string hash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
 
-            await _node.SendToAsync(deviceId, Packet.Create(PacketType.FileComplete, b =>
+            await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileComplete, b =>
             {
                 b["transferId"] = transferId;
                 b["ok"] = true;
@@ -128,7 +132,7 @@ public sealed class FileTransferService
             // Tell the receiver we failed (e.g. a locked/unreadable file) so it doesn't hang at 0%.
             try
             {
-                await _node.SendToAsync(deviceId, Packet.Create(PacketType.FileComplete, b =>
+                await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileComplete, b =>
                 {
                     b["transferId"] = transferId;
                     b["ok"] = false;
@@ -140,17 +144,17 @@ public sealed class FileTransferService
 
     // ---- Receiving ------------------------------------------------------------
 
-    public void HandlePacket(Packet packet)
+    public void HandlePacket(Packet packet, CancellationToken session)
     {
         switch (packet.Type)
         {
-            case PacketType.FileOffer: BeginReceive(packet); break;
-            case PacketType.FileChunk: ReceiveChunk(packet); break;
-            case PacketType.FileComplete: CompleteReceive(packet); break;
+            case PacketType.FileOffer: BeginReceive(packet, session); break;
+            case PacketType.FileChunk: ReceiveChunk(packet, session); break;
+            case PacketType.FileComplete: CompleteReceive(packet, session); break;
         }
     }
 
-    private void BeginReceive(Packet packet)
+    private void BeginReceive(Packet packet, CancellationToken session)
     {
         string transferId = packet.GetString("transferId") ?? "";
         string name = Path.GetFileName(packet.GetString("name") ?? "conduit-file");
@@ -159,7 +163,7 @@ public sealed class FileTransferService
         // A transfer already in flight under this id means a duplicate offer (e.g. the
         // same send arriving over two connections). Ignore it so we don't reopen the
         // destination file and truncate the bytes already written.
-        if (_incoming.ContainsKey(transferId))
+        if (session.IsCancellationRequested || _incoming.ContainsKey((session, transferId)))
         {
             _log.Warning("Duplicate file offer for transfer {Id} ({Name}); ignoring", transferId, name);
             return;
@@ -175,57 +179,63 @@ public sealed class FileTransferService
             Stream = File.Create(dest),
             Size = size
         };
-        _incoming[transferId] = incoming;
+        _incoming[(session, transferId)] = incoming;
         _log.Information("Receiving {Name} ({Size} bytes) → {Dest}", name, size, dest);
         Report(new TransferProgress { Id = transferId, Name = name, IsSending = false, Total = size });
+        incoming.Closed = session.Register(() => _ = Task.Run(() =>
+        {
+            lock (incoming)
+            {
+                if (_incoming.TryRemove((session, transferId), out _)) AbortReceive(incoming);
+            }
+        }));
     }
 
-    private void ReceiveChunk(Packet packet)
+    private void ReceiveChunk(Packet packet, CancellationToken session)
     {
         string transferId = packet.GetString("transferId") ?? "";
-        if (!_incoming.TryGetValue(transferId, out var inc)) return;
+        if (!_incoming.TryGetValue((session, transferId), out var inc)) return;
 
-        int seq = packet.GetInt("seq");
-        byte[] data = Convert.FromBase64String(packet.GetString("dataB64") ?? "");
-        inc.Pending[seq] = data;
+        lock (inc)
+        {
+            if (session.IsCancellationRequested) return;
+            int seq = packet.GetInt("seq");
+            byte[] data = Convert.FromBase64String(packet.GetString("dataB64") ?? "");
+            inc.Pending[seq] = data;
 
-        // Flush any in-order chunks to disk to keep memory bounded.
-        while (inc.Pending.TryGetValue(inc.NextSeq, out var chunk))
-        {
-            inc.Stream.Write(chunk, 0, chunk.Length);
-            inc.Received += chunk.Length;
-            inc.Pending.Remove(inc.NextSeq);
-            inc.NextSeq++;
-        }
+            // Flush any in-order chunks to disk to keep memory bounded.
+            while (inc.Pending.TryGetValue(inc.NextSeq, out var chunk))
+            {
+                inc.Stream.Write(chunk, 0, chunk.Length);
+                inc.Received += chunk.Length;
+                inc.Pending.Remove(inc.NextSeq);
+                inc.NextSeq++;
+            }
 
-        var progress = new TransferProgress
-        {
-            Id = inc.TransferId, Name = inc.Name, IsSending = false,
-            Transferred = inc.Received, Total = inc.Size
-        };
-        if (progress.Percent != inc.LastPercent)
-        {
-            inc.LastPercent = progress.Percent;
-            Report(progress);
+            var progress = new TransferProgress
+            {
+                Id = inc.TransferId, Name = inc.Name, IsSending = false,
+                Transferred = inc.Received, Total = inc.Size
+            };
+            if (progress.Percent != inc.LastPercent)
+            {
+                inc.LastPercent = progress.Percent;
+                Report(progress);
+            }
         }
     }
 
-    private void CompleteReceive(Packet packet)
+    private void CompleteReceive(Packet packet, CancellationToken session)
     {
         string transferId = packet.GetString("transferId") ?? "";
-        if (!_incoming.TryRemove(transferId, out var inc)) return;
+        if (!_incoming.TryRemove((session, transferId), out var inc)) return;
+        inc.Closed.Dispose();
 
         // The sender couldn't read the file (e.g. a locked file) — clean up and fail, don't hang at 0%.
         if (!packet.GetBool("ok", true))
         {
-            inc.Stream.Dispose();
-            try { File.Delete(inc.Path); } catch { /* best effort */ }
             _log.Warning("Sender reported failure for {Name}", inc.Name);
-            Report(new TransferProgress
-            {
-                Id = inc.TransferId, Name = inc.Name, IsSending = false,
-                Transferred = inc.Received, Total = inc.Size, Done = true, Failed = true
-            });
+            AbortReceive(inc);
             return;
         }
 
@@ -246,6 +256,17 @@ public sealed class FileTransferService
             Transferred = inc.Size, Total = inc.Size, Done = true, Failed = !ok
         });
         FileReceived?.Invoke(this, inc.Path);
+    }
+
+    private void AbortReceive(Incoming inc)
+    {
+        try { inc.Stream.Dispose(); } catch (IOException) { }
+        try { File.Delete(inc.Path); } catch { /* best effort */ }
+        Report(new TransferProgress
+        {
+            Id = inc.TransferId, Name = inc.Name, IsSending = false,
+            Transferred = inc.Received, Total = inc.Size, Done = true, Failed = true
+        });
     }
 
     private void Report(TransferProgress p) => Progress?.Invoke(this, p);

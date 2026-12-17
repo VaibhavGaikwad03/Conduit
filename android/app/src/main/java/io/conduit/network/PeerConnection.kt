@@ -1,5 +1,6 @@
 package io.conduit.network
 
+import android.os.SystemClock
 import android.util.Base64
 import io.conduit.logging.ConduitLog
 import io.conduit.model.ConnectionState
@@ -12,14 +13,16 @@ import io.conduit.storage.AppStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Socket
-import java.net.SocketTimeoutException
+import java.util.concurrent.CancellationException
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -34,9 +37,24 @@ class PeerConnection(
     private val self: DeviceInfo,
     private val store: AppStore,
     private val expectedPeerId: String? = null,
+    private val manualConnect: Boolean = false,
 ) {
     private val log = ConduitLog.tag("Connection")
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stateLock = Any()
+    @Volatile var state = ConnectionState.HANDSHAKING
+        private set
+    @Volatile private var workers: CoroutineScope? = null
+    @Volatile private var ready = false
+    @Volatile private var closeReason: String? = null
+    @Volatile private var heartbeat: PendingHeartbeat? = null
+    private val closedSignal = CompletableDeferred<Unit>()
+    internal val closed: kotlinx.coroutines.Deferred<Unit> get() = closedSignal
+    @Volatile var roundTripMs: Long? = null
+        private set
+
+    private class PendingHeartbeat(val probe: HeartbeatProbe) {
+        val reply = CompletableDeferred<Long>()
+    }
     private val writeLock = Mutex()
     // All outgoing packets funnel through one FIFO queue drained by a single writer, so the
     // bytes hit the socket in the exact order send() was called. Without this, launching a
@@ -49,25 +67,32 @@ class PeerConnection(
     @Volatile private var sendCipher: SessionCipher? = null
     private var receiveCipher: SessionCipher? = null
     private var streamKey: ByteArray? = null
-    private var videoSession: VideoSession? = null
+    @Volatile private var videoSession: VideoSession? = null
     internal val video: VideoSession? get() = videoSession?.takeIf { isAuthenticated && !it.closed }
     internal fun revokeVideo() { videoSession?.close() }
     internal lateinit var pairingKey: ByteArray
         private set
     internal var pairingStarted = false // guarded by the node's pairing lock
     private val handshakeFinished = CompletableDeferred<Unit>()
-    var peer: DeviceInfo? = null
+    @Volatile var peer: DeviceInfo? = null
         private set
-    internal var peerPublicKey: String? = null
+    @Volatile internal var peerPublicKey: String? = null
         private set
     internal val remoteAddress = socket.inetAddress?.hostAddress
 
-    val isConnected get() = !socket.isClosed
+    val isConnected get() = state != ConnectionState.DISCONNECTING && state != ConnectionState.DISCONNECTED
     val isEncrypted get() = isConnected && sendCipher != null
-    val isAuthenticated: Boolean
-        get() = isEncrypted && peer?.let { device ->
-            store.getPaired(device.deviceId)?.let { it.publicKey == peerPublicKey }
-        } == true
+    internal val isReady get() = ready && isEncrypted
+    internal val hasPinnedIdentity get() = peer?.let { store.getPaired(it.deviceId)?.publicKey == peerPublicKey } == true
+    val isAuthenticated get() = isReady && hasPinnedIdentity
+    internal var remoteManualConnect = false
+        private set
+    internal var duplicate = false
+        private set
+    internal var wasAuthenticated = false
+        private set
+    private var supportsSelection = false
+    internal var reserveSession: ((PeerConnection) -> Boolean)? = null
 
     internal val fileStreamKey get() = if (isAuthenticated) streamKey?.copyOf() else null
 
@@ -75,36 +100,50 @@ class PeerConnection(
     var onHandshaked: ((DeviceInfo) -> Unit)? = null
     var onDisconnected: (() -> Unit)? = null
 
-    fun start() {
-        scope.launch {
+    internal suspend fun run() = coroutineScope {
+        workers = this
+        // Closing the socket bounds the whole handshake, even if a peer dribbles bytes or never reads.
+        val handshakeDeadline = launch(Dispatchers.Default) {
+            delay(10_000)
+            close("handshake-timeout")
+        }
+        var writer: Job? = null
+        var monitor: Job? = null
+        try {
             try {
-                try {
-                    socket.soTimeout = 10_000
-                    handshake()
-                    socket.soTimeout = 0
-                } catch (e: HandshakeException) {
-                    log.w("Rejected session: ${e.message}")
-                    return@launch
-                } catch (e: SocketTimeoutException) {
-                    log.w("Rejected session: handshake timed out")
-                    return@launch
-                } catch (e: Exception) {
-                    log.w("Rejected session: malformed or incomplete handshake (${e.javaClass.simpleName})")
-                    return@launch
-                }
-                log.i("Encrypted session established (authenticated=$isAuthenticated)")
-                onHandshaked?.invoke(checkNotNull(peer))
-                handshakeFinished.complete(Unit)
-                scope.launch { writeLoop() }
-                readLoop()
+                handshake()
+                if (!selectSession()) return@coroutineScope
+            } catch (e: HandshakeException) {
+                log.w("Rejected session: ${e.message}")
+                close("invalid-handshake")
+                return@coroutineScope
             } catch (e: Exception) {
-                log.w(e, "Session with ${peer?.name} ended")
+                if (isConnected) log.w("Handshake failed (errorType=${e.javaClass.simpleName})")
+                close("handshake-failed")
+                return@coroutineScope
             } finally {
-                log.i("Disconnected from ${peer?.name}")
-                close()
-                handshakeFinished.complete(Unit)
-                onDisconnected?.invoke()
+                handshakeDeadline.cancel()
             }
+            if (onHandshaked != null) onHandshaked?.invoke(checkNotNull(peer)) else markReady()
+            handshakeFinished.complete(Unit)
+            if (!isReady) return@coroutineScope
+
+            writer = launch { writeLoop() }
+            monitor = launch(Dispatchers.Default) { heartbeatLoop() }
+            readLoop()
+            close("remote-eof")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isConnected) log.w("Session read failed (deviceId=${peer?.deviceId}, errorType=${e.javaClass.simpleName})")
+            close("read-failed")
+        } finally {
+            close("session-ended")
+            workers = null
+            handshakeFinished.complete(Unit)
+            writer?.cancel()
+            monitor?.cancel()
+            onDisconnected?.invoke()
         }
     }
 
@@ -116,6 +155,8 @@ class PeerConnection(
             put("name", self.name)
             put("deviceType", "android")
             put("protocol", Ports.PROTOCOL_VERSION)
+            if (reserveSession != null) put("sessionLifecycle", 1)
+            if (manualConnect) put("manualConnect", true)
             put("publicKey", crypto.publicKeyBase64)
             put("challenge", Base64.encodeToString(ByteArray(32).also(random::nextBytes), Base64.NO_WRAP))
         }
@@ -183,11 +224,62 @@ class PeerConnection(
             type = if (packet.getString("deviceType") == "windows") DeviceType.WINDOWS else DeviceType.ANDROID,
             ipAddress = remoteAddress,
             protocol = Ports.PROTOCOL_VERSION,
-            state = ConnectionState.CONNECTED,
+            state = ConnectionState.ENCRYPTED,
         )
         peerPublicKey = peerKey
         receiveCipher = receive
         sendCipher = send
+        supportsSelection = packet.getLong("sessionLifecycle") == 1L
+        remoteManualConnect = supportsSelection && packet.getBool("manualConnect")
+        synchronized(stateLock) { if (isConnected) transition(ConnectionState.ENCRYPTED) }
+    }
+
+    private fun selectSession(): Boolean {
+        if (!isEncrypted) return false
+        val reserve = reserveSession ?: return true
+        if (!supportsSelection) return reserve(this)
+        if (ConnectionPolicy.isSelector(self.deviceId, checkNotNull(peer).deviceId)) {
+            val selected = reserve(this)
+            writeFrame(Packet.create(ConnectionPolicy.SELECTION_PACKET) {
+                put("selected", selected)
+                put("duplicate", duplicate)
+            })
+            if (!selected) {
+                close(if (duplicate) "duplicate" else "selection-declined")
+                return false
+            }
+            return readSelection()?.getBool("ack") == true
+        }
+        val decision = readSelection() ?: return false
+        if (decision.getBool("selected")) {
+            if (!reserve(this)) return false
+            writeFrame(Packet.create(ConnectionPolicy.SELECTION_PACKET) { put("ack", true) })
+            return true
+        }
+        duplicate = decision.getBool("duplicate")
+        close(if (duplicate) "duplicate" else "selection-declined")
+        return false
+    }
+
+    private fun readSelection(): Packet? {
+        val frame = FrameCodec.readFrame(input) ?: return null
+        val decision = Packet.fromJson(checkNotNull(receiveCipher).decrypt(frame).toString(Charsets.UTF_8))
+        if (decision.type != ConnectionPolicy.SELECTION_PACKET) throw HandshakeException("Expected encrypted session selection")
+        return decision
+    }
+
+    internal fun markDuplicate() { duplicate = true }
+
+    internal fun markReady() = synchronized(stateLock) {
+        if (!isEncrypted) return
+        ready = true
+        if (isAuthenticated) markAuthenticated()
+    }
+
+    internal fun markAuthenticated() = synchronized(stateLock) {
+        if (!isAuthenticated) return
+        wasAuthenticated = true
+        transition(ConnectionState.AUTHENTICATED)
     }
 
     private fun checkPairedKey(peerId: String, peerKey: String) {
@@ -206,61 +298,123 @@ class PeerConnection(
                 continue
             }
             if (packet.type == PacketType.PING) {
-                send(Packet.create(PacketType.PONG))
+                send(Packet.create(PacketType.PONG) { put("replyTo", packet.id) })
                 continue
             }
-            if (packet.type == PacketType.PONG) continue // heartbeat ack — nothing to route
+            if (packet.type == PacketType.PONG) {
+                val pending = heartbeat
+                val replyTo = if (packet.body.has("replyTo")) packet.body.opt("replyTo") as? String ?: continue else null
+                pending?.probe?.roundTripMs(replyTo, SystemClock.elapsedRealtime())
+                    ?.let { pending.reply.complete(it) }
+                continue
+            }
             onPacket?.invoke(packet)
         }
     }
 
-    fun send(packet: Packet) {
-        if (!isEncrypted) { log.w("Cannot send ${packet.type} before handshake"); return }
-        // Hand off to the single writer; ordering is preserved by the queue, not by luck.
-        sendQueue.trySend(packet)
+    private suspend fun heartbeatLoop() {
+        val connectedAt = SystemClock.elapsedRealtime()
+        while (isReady) {
+            delay(ConnectionPolicy.HEARTBEAT_INTERVAL_MS)
+            if (!isAuthenticated && SystemClock.elapsedRealtime() - connectedAt >= ConnectionPolicy.UNAUTHENTICATED_LIFETIME_MS) {
+                close("unauthenticated-session-expired")
+                return
+            }
+            val ping = Packet.create(PacketType.PING)
+            val pending = PendingHeartbeat(HeartbeatProbe(ping.id, SystemClock.elapsedRealtime(), !supportsSelection))
+            heartbeat = pending
+            try {
+                if (!send(ping)) return
+                val ms = withTimeoutOrNull(ConnectionPolicy.HEARTBEAT_TIMEOUT_MS) { pending.reply.await() }
+                if (ms == null) {
+                    log.w("Heartbeat timed out (deviceId=${peer?.deviceId})")
+                    close("heartbeat-timeout")
+                    return
+                }
+                roundTripMs = ms
+                log.d("Heartbeat acknowledged (deviceId=${peer?.deviceId}, roundTripMs=$ms)")
+            } finally {
+                heartbeat = null
+            }
+        }
     }
 
-    /** The one place packets are written. Drains the queue in FIFO order so socket order == send order. */
+    fun send(packet: Packet): Boolean = isEncrypted && sendQueue.trySend(packet).isSuccess
+
+    internal fun sendAuthenticated(packet: Packet) {
+        if (!isAuthenticated || !send(packet)) throw java.io.IOException("Authenticated session ended")
+    }
+
+    private fun writeFrame(packet: Packet) {
+        val cipher = checkNotNull(sendCipher)
+        FrameCodec.writeFrame(output, cipher.encrypt(packet.toJson().toByteArray()))
+    }
+
+    /** Retain the existing FIFO packet writer. Socket errors terminate the entire session. */
     private suspend fun writeLoop() {
-        val c = sendCipher ?: return
         try {
             for (packet in sendQueue) {
-                try {
-                    val frame = c.encrypt(packet.toJson().toByteArray())
-                    writeLock.withLock { FrameCodec.writeFrame(output, frame) }
-                } catch (e: Exception) {
-                    log.w(e, "Send ${packet.type} failed")
+                writeLock.withLock {
+                    if (isConnected) writeFrame(packet)
                 }
             }
-        } catch (_: Exception) {
-            // Channel closed / scope cancelled — nothing more to write.
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isConnected) log.w("Session write failed (deviceId=${peer?.deviceId}, errorType=${e.javaClass.simpleName})")
+            close("write-failed")
         }
     }
 
-    /** Send one final packet (best-effort), flush it, then close — used for a graceful disconnect. */
-    fun closeWith(packet: Packet) {
-        revokeVideo()
-        val c = sendCipher ?: return close()
+    /** One bounded best-effort farewell. Socket close interrupts a blocked writer. */
+    fun closeWith(packet: Packet, reason: String = "pairing-ended") {
+        if (!beginDisconnect(reason)) return
+        val scope = workers ?: return close(reason)
+        val deadline = scope.launch(Dispatchers.Default) {
+            delay(1_000)
+            close(reason)
+        }
         scope.launch {
             try {
-                val frame = c.encrypt(packet.toJson().toByteArray())
-                writeLock.withLock {
-                    FrameCodec.writeFrame(output, frame)
-                    output.flush()
-                }
+                writeLock.withLock { writeFrame(packet) }
             } catch (e: Exception) {
-                log.w(e, "Farewell send failed")
+                log.d("Farewell failed (errorType=${e.javaClass.simpleName})")
             } finally {
-                close()
+                close(reason)
+                deadline.cancel()
             }
         }
     }
 
-    fun close() {
+    private fun beginDisconnect(reason: String): Boolean {
+        synchronized(stateLock) {
+            if (!isConnected) return false
+            closeReason = reason
+            transition(ConnectionState.DISCONNECTING)
+        }
         revokeVideo()
-        sendQueue.close()
-        scope.cancel()
-        runCatching { socket.close() }
+        return true
+    }
+
+    fun close(reason: String = "disposed") {
+        synchronized(stateLock) {
+            if (state == ConnectionState.DISCONNECTED) return
+            if (state != ConnectionState.DISCONNECTING) {
+                closeReason = reason
+                transition(ConnectionState.DISCONNECTING)
+            }
+            runCatching { socket.close() }
+            transition(ConnectionState.DISCONNECTED)
+        }
+        sendQueue.cancel()
+        closedSignal.complete(Unit)
+        revokeVideo()
+    }
+
+    private fun transition(next: ConnectionState) {
+        if (state == next) return
+        log.i("Session transition (deviceId=${peer?.deviceId ?: expectedPeerId}, from=$state, to=$next, reason=$closeReason)")
+        state = next
     }
 
     private class HandshakeException(message: String) : Exception(message)

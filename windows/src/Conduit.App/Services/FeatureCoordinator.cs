@@ -32,7 +32,7 @@ public sealed class FeatureCoordinator
     private const long StreamThreshold = 1 * 1024 * 1024;
 
     // In-flight searches we're serving for the peer, keyed by requestId, so a cancel can abort them.
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _searchCancels = new();
+    private readonly ConcurrentDictionary<(CancellationToken Session, string Id), CancellationTokenSource> _searchCancels = new();
 
     /// <summary>Latest phone status for the dashboard.</summary>
     public PhoneStatus Status { get; } = new();
@@ -123,19 +123,19 @@ public sealed class FeatureCoordinator
                 case PacketType.FileOffer:
                     // A stream offer means the bytes come over the raw fast port, not as chunks here.
                     if (packet.GetBool("stream"))
-                        _stream.RegisterIncoming(packet.GetString("transferId") ?? "", e.Peer.DeviceId,
+                        _stream.RegisterIncoming(packet.GetString("transferId") ?? "", e.Session,
                             packet.GetString("name") ?? "conduit-file", packet.GetLong("size"));
                     else
-                        _files.HandlePacket(packet);
+                        _files.HandlePacket(packet, e.Session.Closed);
                     break;
 
                 case PacketType.FileChunk:
                 case PacketType.FileComplete:
-                    _files.HandlePacket(packet);
+                    _files.HandlePacket(packet, e.Session.Closed);
                     break;
 
                 case PacketType.FileSearch:
-                    HandleFileSearch(e.Peer.DeviceId, packet);
+                    HandleFileSearch(e.Session, packet);
                     break;
 
                 case PacketType.FileSearchResult:
@@ -143,19 +143,19 @@ public sealed class FeatureCoordinator
                     break;
 
                 case PacketType.FileSearchCancel:
-                    HandleFileSearchCancel(packet);
+                    HandleFileSearchCancel(e.Session, packet);
                     break;
 
                 case PacketType.FileRequest:
                 {
                     var path = _search.Resolve(packet.GetString("id") ?? "");
-                    if (path is not null) _ = SendFileAsync(e.Peer.DeviceId, path);
+                    if (path is not null) _ = SendFileAsync(e.Session, path);
                     else _log.Warning("file-request for unknown id ignored");
                     break;
                 }
 
                 case PacketType.DirList:
-                    HandleDirList(e.Peer.DeviceId, packet);
+                    _ = Task.Run(() => HandleDirListAsync(e.Session, packet));
                     break;
 
                 case PacketType.DirListResult:
@@ -207,15 +207,18 @@ public sealed class FeatureCoordinator
     // ---- Outgoing convenience helpers (called from the UI) --------------------
 
     /// <summary>Sends a file, choosing the fast raw-stream path for big files and chunks for small ones.</summary>
-    public Task SendFileAsync(string deviceId, string path)
+    public Task SendFileAsync(string deviceId, string path) =>
+        _node.AuthenticatedSessionFor(deviceId) is { } session ? SendFileAsync(session, path) : Task.CompletedTask;
+
+    private Task SendFileAsync(PeerConnection session, string path)
     {
         try
         {
             if (new FileInfo(path).Length >= StreamThreshold)
-                return _stream.SendFileAsync(deviceId, path);
+                return _stream.SendFileAsync(session, path);
         }
         catch { /* fall through to the chunked path */ }
-        return _files.SendFileAsync(deviceId, path);
+        return _files.SendFileAsync(session, path);
     }
 
     public Task SendClipboardAsync(string deviceId, string text) =>
@@ -371,22 +374,27 @@ public sealed class FeatureCoordinator
 
     // ---- File-search packet handling ------------------------------------------
 
-    private void HandleFileSearch(string fromDeviceId, Packet packet)
+    private void HandleFileSearch(PeerConnection session, Packet packet)
     {
         var requestId = packet.GetString("requestId") ?? "";
         var query = packet.GetString("query") ?? "";
 
         // Walk the disk off the receive loop so an incoming file-search-cancel can be processed
         // (and abort this walk) while it runs, rather than being queued behind it.
-        var cts = new CancellationTokenSource();
-        if (requestId.Length > 0) _searchCancels[requestId] = cts;
-        _ = Task.Run(() =>
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(session.Closed);
+        var id = (session.Closed, requestId);
+        if (!_searchCancels.TryAdd(id, cts))
+        {
+            cts.Dispose();
+            return;
+        }
+        _ = Task.Run(async () =>
         {
             try
             {
                 var (results, truncated) = _search.Search(query, cts.Token);
                 if (cts.IsCancellationRequested) return; // stopped by the peer — don't reply
-                _ = _node.SendToAsync(fromDeviceId, Packet.Create(PacketType.FileSearchResult, b =>
+                await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileSearchResult, b =>
                 {
                     b["requestId"] = requestId;
                     b["truncated"] = truncated;
@@ -403,22 +411,28 @@ public sealed class FeatureCoordinator
                     b["results"] = arr;
                 }));
             }
+            catch (Exception) when (session.Closed.IsCancellationRequested) { }
             catch (Exception ex) { _log.Error(ex, "File search failed"); }
             finally
             {
-                if (requestId.Length > 0) _searchCancels.TryRemove(requestId, out _);
-                cts.Dispose();
+                lock (cts)
+                {
+                    _searchCancels.TryRemove(id, out _);
+                    cts.Dispose();
+                }
             }
         });
     }
 
     /// <summary>Peer asked us to stop a search it started — abort the matching in-flight walk.</summary>
-    private void HandleFileSearchCancel(Packet packet)
+    private void HandleFileSearchCancel(PeerConnection session, Packet packet)
     {
         var requestId = packet.GetString("requestId") ?? "";
-        if (requestId.Length > 0 && _searchCancels.TryGetValue(requestId, out var cts))
+        var id = (session.Closed, requestId);
+        if (_searchCancels.TryGetValue(id, out var cts))
         {
-            cts.Cancel();
+            lock (cts)
+                if (_searchCancels.TryGetValue(id, out var active) && active == cts) cts.Cancel();
             _log.Information("File search {RequestId} cancelled by peer", requestId);
         }
     }
@@ -455,31 +469,37 @@ public sealed class FeatureCoordinator
     // ---- Remote file browser handling -----------------------------------------
 
     /// <summary>Peer asked us to list a folder — resolve its token and reply with the entries.</summary>
-    private void HandleDirList(string fromDeviceId, Packet packet)
+    private async Task HandleDirListAsync(PeerConnection session, Packet packet)
     {
         var requestId = packet.GetString("requestId") ?? "";
         var token = packet.GetString("token") ?? "";
-        var listing = _search.List(token);
-        _ = _node.SendToAsync(fromDeviceId, Packet.Create(PacketType.DirListResult, b =>
+        if (!session.IsAuthenticated) return;
+        try
         {
-            b["requestId"] = requestId;
-            b["token"] = token;
-            b["name"] = listing.Name;
-            b["path"] = listing.Path;
-            if (listing.Parent is not null) b["parent"] = listing.Parent;
-            if (listing.Error is not null) b["error"] = listing.Error;
-            var arr = new JsonArray();
-            foreach (var en in listing.Entries)
-                arr.Add(new JsonObject
-                {
-                    ["name"] = en.Name,
-                    ["isDir"] = en.IsDir,
-                    ["token"] = en.Token,
-                    ["size"] = en.Size,
-                    ["mime"] = en.Mime,
-                });
-            b["entries"] = arr;
-        }));
+            var listing = _search.List(token);
+            await session.SendAuthenticatedAsync(Packet.Create(PacketType.DirListResult, b =>
+            {
+                b["requestId"] = requestId;
+                b["token"] = token;
+                b["name"] = listing.Name;
+                b["path"] = listing.Path;
+                if (listing.Parent is not null) b["parent"] = listing.Parent;
+                if (listing.Error is not null) b["error"] = listing.Error;
+                var arr = new JsonArray();
+                foreach (var en in listing.Entries)
+                    arr.Add(new JsonObject
+                    {
+                        ["name"] = en.Name,
+                        ["isDir"] = en.IsDir,
+                        ["token"] = en.Token,
+                        ["size"] = en.Size,
+                        ["mime"] = en.Mime,
+                    });
+                b["entries"] = arr;
+            }));
+        }
+        catch (Exception) when (session.Closed.IsCancellationRequested) { }
+        catch (Exception ex) { _log.Error(ex, "Directory listing failed"); }
     }
 
     private void HandleDirListResult(string fromDeviceId, Packet packet)

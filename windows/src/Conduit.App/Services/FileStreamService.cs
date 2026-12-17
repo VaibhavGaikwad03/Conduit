@@ -37,7 +37,7 @@ public sealed class FileStreamService
     public event EventHandler<TransferProgress>? Progress;
     public event EventHandler<string>? FileReceived;
 
-    private sealed record Pending(string SenderDeviceId, string Name, long Size);
+    private sealed record Pending(PeerConnection Session, string Name, long Size);
 
     public FileStreamService(ConduitNode node, string downloadFolder)
     {
@@ -56,63 +56,71 @@ public sealed class FileStreamService
     }
 
     /// <summary>A peer announced (via file-offer{stream}) that it's about to stream this file to us.</summary>
-    public void RegisterIncoming(string transferId, string senderDeviceId, string name, long size)
+    public void RegisterIncoming(string transferId, PeerConnection session, string name, long size)
     {
         if (string.IsNullOrEmpty(transferId)) return;
         var clean = Path.GetFileName(name);
-        _pending[transferId] = new Pending(senderDeviceId, clean, size);
+        var pending = new Pending(session, clean, size);
+        if (session.Closed.IsCancellationRequested || !_pending.TryAdd(transferId, pending)) return;
         Report(new TransferProgress { Id = transferId, Name = clean, IsSending = false, Total = size });
         // If the raw stream never connects, don't leave the UI stuck at 0%.
-        _ = Task.Delay(20_000).ContinueWith(t =>
+        _ = ExpireOfferAsync(transferId, pending);
+    }
+
+    private async Task ExpireOfferAsync(string transferId, Pending pending)
+    {
+        try { await Task.Delay(20_000, pending.Session.Closed).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+        if (_pending.TryRemove(new KeyValuePair<string, Pending>(transferId, pending)))
         {
-            if (_pending.TryRemove(transferId, out _))
-            {
-                _log.Warning("Stream for {Name} never arrived", clean);
-                Report(new TransferProgress { Id = transferId, Name = clean, IsSending = false, Total = size, Done = true, Failed = true });
-            }
-        });
+            Report(new TransferProgress { Id = transferId, Name = pending.Name, IsSending = false,
+                Total = pending.Size, Done = true, Failed = true });
+        }
     }
 
     // ---- Sending --------------------------------------------------------------
 
     /// <summary>Announces the file, then streams its bytes raw+encrypted to the peer's stream port.</summary>
-    public async Task SendFileAsync(string deviceId, string path)
+    public Task SendFileAsync(string deviceId, string path) =>
+        _node.AuthenticatedSessionFor(deviceId) is { } session ? SendFileAsync(session, path) : Task.CompletedTask;
+
+    internal async Task SendFileAsync(PeerConnection session, string path)
     {
         var info = new FileInfo(path);
         if (!info.Exists) { _log.Warning("File not found: {Path}", path); return; }
 
-        var key = _node.SessionKeyFor(deviceId);
-        var ip = _node.IpFor(deviceId);
+        var key = session.FileStreamKey;
+        var ip = session.RemoteAddress;
         if (key is null || ip is null)
         {
-            _log.Warning("No key/ip for {Id}; can't stream {Name}", deviceId, info.Name);
+            _log.Warning("No key/ip for {Id}; can't stream {Name}", session.Peer?.DeviceId, info.Name);
             return;
         }
 
         var transferId = Guid.NewGuid().ToString("N");
         var progress = new TransferProgress { Id = transferId, Name = info.Name, IsSending = true, Total = info.Length };
         Report(progress);
-        _log.Information("Streaming {Name} ({Size} bytes) to {Id}", info.Name, info.Length, deviceId);
-
-        await _node.SendToAsync(deviceId, Packet.Create(PacketType.FileOffer, b =>
-        {
-            b["transferId"] = transferId;
-            b["name"] = info.Name;
-            b["size"] = info.Length;
-            b["mime"] = "application/octet-stream";
-            b["stream"] = true;
-        }));
+        _log.Information("Streaming {Name} ({Size} bytes) to {Id}", info.Name, info.Length, session.Peer?.DeviceId);
 
         try
         {
+            var ct = session.Closed;
+            await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileOffer, b =>
+            {
+                b["transferId"] = transferId;
+                b["name"] = info.Name;
+                b["size"] = info.Length;
+                b["mime"] = "application/octet-stream";
+                b["stream"] = true;
+            }));
             using var client = new TcpClient { SendBufferSize = 1 << 20 };
-            await client.ConnectAsync(ip, ConduitPorts.FileStream);
+            await client.ConnectAsync(ip, ConduitPorts.FileStream, ct);
             await using var net = client.GetStream();
 
             // Header: magic, our device id, the transfer id — all plaintext, just to route the stream.
-            await FrameCodec.WriteFrameAsync(net, Magic, default);
-            await FrameCodec.WriteFrameAsync(net, Encoding.UTF8.GetBytes(_node.Self.DeviceId), default);
-            await FrameCodec.WriteFrameAsync(net, Encoding.UTF8.GetBytes(transferId), default);
+            await FrameCodec.WriteFrameAsync(net, Magic, ct);
+            await FrameCodec.WriteFrameAsync(net, Encoding.UTF8.GetBytes(_node.Self.DeviceId), ct);
+            await FrameCodec.WriteFrameAsync(net, Encoding.UTF8.GetBytes(transferId), ct);
 
             var cipher = new SessionCipher(key);
             var buffer = new byte[BlockSize];
@@ -120,15 +128,15 @@ public sealed class FileStreamService
             int lastPercent = -1;
             await using var fs = File.OpenRead(path);
             int read;
-            while ((read = await fs.ReadAsync(buffer)) > 0)
+            while ((read = await fs.ReadAsync(buffer, ct)) > 0)
             {
                 var plain = read == buffer.Length ? buffer : buffer[..read];
-                await FrameCodec.WriteFrameAsync(net, cipher.Encrypt(plain), default);
+                await FrameCodec.WriteFrameAsync(net, cipher.Encrypt(plain), ct);
                 sent += read;
                 progress.Transferred = sent;
                 if (progress.Percent != lastPercent) { lastPercent = progress.Percent; Report(progress); }
             }
-            await FrameCodec.WriteFrameAsync(net, [], default); // zero-length frame = end of stream
+            await FrameCodec.WriteFrameAsync(net, [], ct); // zero-length frame = end of stream
 
             progress.Transferred = progress.Total;
             progress.Done = true;
@@ -152,7 +160,7 @@ public sealed class FileStreamService
             try
             {
                 var client = await _listener!.AcceptTcpClientAsync(ct);
-                _ = Task.Run(() => HandleIncomingAsync(client, ct), ct);
+                _ = Task.Run(() => HandleIncomingAsync(client, ct));
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex) { _log.Warning(ex, "File stream accept error"); }
@@ -167,18 +175,22 @@ public sealed class FileStreamService
         FileStream? fs = null;
         try
         {
+            using var header = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            header.CancelAfter(TimeSpan.FromSeconds(5));
             await using var net = client.GetStream();
-            var magic = await FrameCodec.ReadFrameAsync(net, ct);
+            var magic = await FrameCodec.ReadFrameAsync(net, header.Token);
             if (magic is null || !magic.AsSpan().SequenceEqual(Magic)) return;
-            var senderId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, ct) ?? []);
-            var transferId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, ct) ?? []);
+            var senderId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token) ?? []);
+            var transferId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token) ?? []);
 
-            var pending = await WaitForOfferAsync(transferId, ct);
-            if (pending is null) { _log.Warning("Stream for unknown transfer {Id} — dropping", transferId); return; }
-            _pending.TryRemove(transferId, out _);
-
-            var key = _node.SessionKeyFor(senderId);
+            var session = _node.AuthenticatedSessionFor(senderId);
+            var key = session?.FileStreamKey;
             if (key is null) { _log.Warning("No key for stream sender {Id}", senderId); return; }
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, session!.Closed);
+            ct = lifetime.Token;
+            var pending = await WaitForOfferAsync(transferId, ct);
+            if (pending?.Session != session ||
+                !_pending.TryRemove(new KeyValuePair<string, Pending>(transferId, pending))) return;
             var cipher = new SessionCipher(key);
 
             dest = UniquePath(Path.Combine(_downloadFolder, pending.Name));
@@ -199,6 +211,7 @@ public sealed class FileStreamService
                 if (progress.Percent != lastPercent) { lastPercent = progress.Percent; Report(progress); }
             }
             await fs.FlushAsync(ct);
+            ct.ThrowIfCancellationRequested();
             fs.Dispose();
             fs = null;
 

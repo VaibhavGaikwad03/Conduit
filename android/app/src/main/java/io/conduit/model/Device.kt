@@ -2,7 +2,10 @@ package io.conduit.model
 
 enum class DeviceType { UNKNOWN, ANDROID, WINDOWS }
 
-enum class ConnectionState { DISCONNECTED, DISCOVERED, CONNECTING, CONNECTED, PAIRED }
+enum class ConnectionState {
+    DISCOVERED, CONNECTING, HANDSHAKING, ENCRYPTED, AUTHENTICATED,
+    DISCONNECTING, DISCONNECTED, RECONNECTING,
+}
 
 /** A device seen on the network. */
 data class DeviceInfo(

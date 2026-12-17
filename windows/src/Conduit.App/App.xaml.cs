@@ -15,6 +15,7 @@ public partial class App : Application
     private ConduitNode? _node;
     private AppStore? _store;
     private MainWindow? _window;
+    private FileStreamService? _fileStream;
 
     // Only one Conduit may run per user (it binds the LAN ports). A second launch signals the
     // running instance to surface its window, then exits. Names are per-user so separate logins
@@ -88,7 +89,7 @@ public partial class App : Application
             }
             var files = new FileTransferService(_node, _store.Config.DownloadFolder);
             files.FileReceived += OnFileReceived;
-            var fileStream = new FileStreamService(_node, _store.Config.DownloadFolder);
+            var fileStream = _fileStream = new FileStreamService(_node, _store.Config.DownloadFolder);
             fileStream.FileReceived += OnFileReceived;
             fileStream.Start();
             var fileSearch = new FileSearchService();
@@ -163,6 +164,7 @@ public partial class App : Application
     {
         Webcam?.Stop();
         ScreenMirror?.Stop();
+        _fileStream?.Stop();
         if (_node is not null) await _node.DisposeAsync();
         _tray?.Dispose();
         ConduitLog.Shutdown();

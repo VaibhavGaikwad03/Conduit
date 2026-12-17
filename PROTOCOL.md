@@ -32,7 +32,12 @@ whenever the app starts. Listeners de-duplicate by `deviceId`.
 
 For a remembered pairing, the device with the smaller device ID can dial
 `senderIp:tcpPort` when disconnected. Discovery supplies a connection hint.
-The TCP handshake authenticates the identity.
+The TCP handshake authenticates the identity. Reconnect uses the latest
+advertised endpoint or the last authenticated endpoint, with jittered exponential
+backoff from roughly 1 second to at most 30 seconds. Retries pause when endpoint
+information is older than 90 seconds and resume on a new beacon. A successful authenticated session
+resets the backoff. Manual disconnect pauses automatic dialing for that device
+for the current app run. Forgetting it also removes the stored pairing.
 
 ## 2. Session framing (TCP 5462)
 
@@ -68,7 +73,8 @@ Every decrypted payload is a JSON object with this envelope:
 
 | type                  | direction        | body |
 |-----------------------|------------------|------|
-| `identity`            | both (handshake) | `{ deviceId, name, deviceType, protocol, publicKey, challenge }` |
+| `identity`            | both (handshake) | `{ deviceId, name, deviceType, protocol, publicKey, challenge, sessionLifecycle?, manualConnect? }` |
+| `session-select`      | both (negotiated handshake) | selector: `{ selected, duplicate }`; recipient acknowledgment: `{ ack: true }` |
 | `pair-request`        | initiator        | `{ requestId }` (matches its envelope ID) |
 | `pair-commit`         | responder        | `{ requestId, commitment }` (32 bytes, base64) |
 | `pair-nonce`          | both             | `{ requestId, nonce }` (32 bytes, base64) |
@@ -76,7 +82,7 @@ Every decrypted payload is a JSON object with this envelope:
 | `pair-finalize`       | both             | `{ requestId }` (initiator commit, responder acknowledgment) |
 | `pair-cancel`         | both             | `{ requestId }` |
 | `ping`                | both             | `{}` |
-| `pong`                | both             | `{}` |
+| `pong`                | both             | `{ replyTo }` — the matching ping envelope ID |
 | `clipboard`           | both             | `{ content, contentType: "text" }` |
 | `file-offer`          | both             | `{ transferId, name, size, mime, stream? }` — `stream:true` means the bytes come over the raw file-stream port (5465), not as `file-chunk`s |
 | `file-chunk`          | both             | `{ transferId, seq, dataB64 }` |
@@ -186,6 +192,36 @@ count against the offered `size`.
 A live TCP socket is connected. A session can exchange encrypted packets after key
 confirmation. A session is authenticated when the confirmed public key also matches
 the locally stored pairing. Feature traffic and remote unpairing require authentication.
+
+### Session selection and heartbeats
+
+When both identity packets advertise `sessionLifecycle: 1`, the peer with the
+smaller device ID in ordinal order selects the socket after key confirmation,
+regardless of which side dialed it. It keeps its existing live selection if a
+second socket arrives. The other peer accepts only a selected socket and
+acknowledges it before the selector begins routing feature or pairing packets.
+The selector sends `selected: false, duplicate: true` on a redundant socket so
+an explicit dial can await readiness on the other socket. Selection packets are
+encrypted under the keys for the socket being selected.
+
+`manualConnect: true` is a transcript-bound hint on an explicit outbound dial.
+A recipient accepts this hint to lift its disconnect pause only after verifying
+the peer's stored public-key pin. An automatic dial cannot lift that pause.
+
+After selection, either endpoint sends a ping with a fresh envelope ID after
+15 seconds, and sends the next probe 15 seconds after a reply. One ping is
+outstanding per socket. A pong echoes
+that ID in `replyTo`. The sender measures round-trip time using a monotonic
+clock and closes the session if there is no matching reply within 10 seconds.
+Closing a session revokes its video and pairing resources and cancels file
+operations tied to that session.
+
+This extension keeps protocol version 4. With a peer that omits
+`sessionLifecycle`, skip the selection exchange and accept an empty pong for
+the one outstanding probe. Crossed dials with older peers do not have the
+two-sided selection guarantee. The existing handshake transcript and encryption
+cover all added fields and messages. After a manual disconnect from an older peer,
+an explicit connect from the updated device clears its pause.
 
 ## 6. First-time pairing with numeric comparison
 

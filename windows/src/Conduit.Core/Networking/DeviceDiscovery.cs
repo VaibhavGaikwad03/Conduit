@@ -19,15 +19,17 @@ public sealed class BeaconEventArgs(DeviceInfo device) : EventArgs
 /// UDP presence layer. Periodically broadcasts this device's identity beacon on port 5461
 /// and listens for beacons from other devices. See PROTOCOL.md §1.
 /// </summary>
-public sealed class DeviceDiscovery : IDisposable
+public sealed class DeviceDiscovery : IAsyncDisposable
 {
     private readonly ILogger _log = ConduitLog.For("Discovery");
     private readonly DeviceInfo _self;
-    private readonly UdpClient _listener;
-    private readonly UdpClient _broadcaster;
-    private CancellationTokenSource? _cts;
+    private readonly object _gate = new();
+    private UdpClient? _listener;
+    private UdpClient? _broadcaster;
+    private readonly CancellationTokenSource _cts = new();
     private Task? _listenTask;
     private Task? _broadcastTask;
+    private Task? _stopped;
 
     public event EventHandler<BeaconEventArgs>? BeaconReceived;
 
@@ -36,28 +38,45 @@ public sealed class DeviceDiscovery : IDisposable
     public DeviceDiscovery(DeviceInfo self)
     {
         _self = self;
-        _listener = new UdpClient
-        {
-            EnableBroadcast = true,
-            ExclusiveAddressUse = false
-        };
-        _listener.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        _listener.Client.Bind(new IPEndPoint(IPAddress.Any, ConduitPorts.Udp));
-
-        _broadcaster = new UdpClient { EnableBroadcast = true };
     }
 
     public void Start()
     {
-        _cts = new CancellationTokenSource();
-        _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_stopped is not null, this);
+            if (_listener is null) StartLocked();
+        }
+    }
+
+    private void StartLocked()
+    {
+        var listener = new UdpClient
+        {
+            EnableBroadcast = true,
+            ExclusiveAddressUse = false
+        };
+        try
+        {
+            listener.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            listener.Client.Bind(new IPEndPoint(IPAddress.Any, ConduitPorts.Udp));
+            _broadcaster = new UdpClient { EnableBroadcast = true };
+            _listener = listener;
+        }
+        catch
+        {
+            listener.Dispose();
+            throw;
+        }
+        _listenTask = Task.Run(() => ListenLoopAsync(listener, _cts.Token));
         _broadcastTask = Task.Run(() => BroadcastLoopAsync(_cts.Token));
         _log.Information("Discovery started on UDP {Port}", ConduitPorts.Udp);
     }
 
     /// <summary>Send a single beacon immediately (e.g. on startup or when a peer connects).</summary>
-    public async Task AnnounceAsync()
+    private async Task AnnounceAsync()
     {
+        if (_broadcaster is not { } broadcaster || _cts.IsCancellationRequested) return;
         try
         {
             var beacon = new JsonObject
@@ -77,9 +96,10 @@ public sealed class DeviceDiscovery : IDisposable
             {
                 try
                 {
-                    await _broadcaster.SendAsync(data, data.Length, new IPEndPoint(target, ConduitPorts.Udp))
+                    await broadcaster.SendAsync(data, new IPEndPoint(target, ConduitPorts.Udp), _cts.Token)
                         .ConfigureAwait(false);
                 }
+                catch (Exception) when (_cts.IsCancellationRequested) { return; }
                 catch (Exception ex)
                 {
                     _log.Verbose(ex, "Beacon send failed for {Target}", target);
@@ -139,20 +159,21 @@ public sealed class DeviceDiscovery : IDisposable
         }
     }
 
-    private async Task ListenLoopAsync(CancellationToken ct)
+    private async Task ListenLoopAsync(UdpClient listener, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                var result = await _listener.ReceiveAsync(ct).ConfigureAwait(false);
+                var result = await listener.ReceiveAsync(ct).ConfigureAwait(false);
                 HandleBeacon(result.Buffer, result.RemoteEndPoint);
             }
-            catch (OperationCanceledException) { break; }
+            catch (Exception) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 _log.Warning(ex, "Error receiving beacon");
-                await Task.Delay(500, CancellationToken.None).ConfigureAwait(false);
+                try { await Task.Delay(500, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
             }
         }
     }
@@ -188,12 +209,19 @@ public sealed class DeviceDiscovery : IDisposable
         }
     }
 
-    public void Dispose()
+    public ValueTask DisposeAsync()
     {
-        _cts?.Cancel();
-        try { _listener.Dispose(); } catch { /* ignore */ }
-        try { _broadcaster.Dispose(); } catch { /* ignore */ }
-        _cts?.Dispose();
+        lock (_gate) return new ValueTask(_stopped ??= StopAsync());
+    }
+
+    private async Task StopAsync()
+    {
+        _cts.Cancel();
+        _listener?.Dispose();
+        _broadcaster?.Dispose();
+        await Task.WhenAll(_listenTask ?? Task.CompletedTask, _broadcastTask ?? Task.CompletedTask)
+            .ConfigureAwait(false);
+        _cts.Dispose();
         _log.Information("Discovery stopped");
     }
 }

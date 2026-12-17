@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using Conduit.App.Services;
+using Conduit.Core.Models;
 using Conduit.Core.Networking;
 using Application = System.Windows.Application;
 using Brush = System.Windows.Media.Brush;
@@ -22,6 +23,7 @@ public sealed class DeviceRow : INotifyPropertyChanged
 
     private bool _connected;
     public bool Connected { get => _connected; set { Set(ref _connected, value); OnChanged(nameof(StatusBrush)); OnChanged(nameof(ActionText)); } }
+    public ConnectionState ConnectionState { get; set; }
 
     private bool _paired;
     public bool Paired { get => _paired; set { Set(ref _paired, value); OnChanged(nameof(StatusBrush)); OnChanged(nameof(ActionText)); } }
@@ -146,10 +148,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public bool SelectedReady => (_selected?.Connected ?? false) && (_selected?.Paired ?? false);
 
     /// <summary>Connected but not paired yet — show a "pair to continue" hint, not the actions.</summary>
-    public bool SelectedConnectedUnpaired => (_selected?.Connected ?? false) && !(_selected?.Paired ?? false);
+    public bool SelectedConnectedUnpaired => _selected?.ConnectionState == ConnectionState.Encrypted && !_selected.Paired;
 
     /// <summary>True when a device is selected but not connected — show a "connect first" hint.</summary>
-    public bool SelectedOffline => _selected is not null && !_selected.Connected;
+    public bool SelectedOffline => _selected is not null && !_selected.Connected && !SelectedConnectedUnpaired;
 
     private bool _drawerOpen;
     public bool DrawerOpen { get => _drawerOpen; set => Set(ref _drawerOpen, value); }
@@ -255,9 +257,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); ToastVisible = false; };
 
-        _node.DevicesChanged += (_, _) => Dispatch(RefreshDevices);
-        _node.PeerConnected += (_, _) => Dispatch(RefreshDevices);
-        _node.PeerDisconnected += (_, _) => Dispatch(RefreshDevices);
+        _node.DevicesChanged += (_, _) => Application.Current.Dispatcher.InvokeAsync(RefreshDevices);
         _coordinator.StatusChanged += (_, _) => Dispatch(UpdateStatus);
         _coordinator.FileProgress += (_, p) => Dispatch(() => OnFileProgress(p));
         _coordinator.SearchResults += (_, r) => Dispatch(() => OnSearchResults(r));
@@ -422,24 +422,34 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private void RefreshDevices()
     {
         // Drop rows for devices that are no longer known (e.g. just forgotten).
-        var live = _node.KnownDevices.Select(d => d.DeviceId).ToHashSet();
+        var known = _node.KnownDevices;
+        var live = known.Select(d => d.DeviceId).ToHashSet();
         for (int i = Devices.Count - 1; i >= 0; i--)
             if (!live.Contains(Devices[i].DeviceId))
                 Devices.RemoveAt(i);
 
-        foreach (var dev in _node.KnownDevices)
+        foreach (var dev in known)
         {
             var row = Devices.FirstOrDefault(d => d.DeviceId == dev.DeviceId);
             bool connected = _node.IsConnected(dev.DeviceId);
-            string status = connected ? "Connected" : dev.IsPaired ? "Paired · offline" : "Discovered";
+            string status = connected ? "Connected" : dev.State switch
+            {
+                ConnectionState.Encrypted when !dev.IsPaired => "Ready to pair",
+                ConnectionState.Connecting or ConnectionState.Handshaking => "Connecting…",
+                ConnectionState.Reconnecting => "Reconnecting…",
+                ConnectionState.Disconnecting => "Disconnecting…",
+                _ => dev.IsPaired ? "Paired · offline" : "Discovered"
+            };
             if (row is null)
-                Devices.Add(new DeviceRow { DeviceId = dev.DeviceId, Name = dev.Name, Status = status, Connected = connected, Paired = dev.IsPaired });
+                Devices.Add(new DeviceRow { DeviceId = dev.DeviceId, Name = dev.Name, Status = status,
+                    Connected = connected, Paired = dev.IsPaired, ConnectionState = dev.State });
             else
             {
                 row.Name = dev.Name;
                 row.Status = status;
                 row.Connected = connected;
                 row.Paired = dev.IsPaired;
+                row.ConnectionState = dev.State;
             }
         }
 

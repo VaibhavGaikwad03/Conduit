@@ -17,12 +17,14 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import io.conduit.logging.ConduitLog
 import io.conduit.network.ConduitNode
+import io.conduit.network.PeerConnection
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import io.conduit.runtime.ConduitRuntime
 import io.conduit.runtime.TransferUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -41,7 +43,7 @@ import java.util.concurrent.ConcurrentHashMap
 class FileFeature(private val context: Context, private val node: ConduitNode) {
     private val log = ConduitLog.tag("FileTransfer")
     private val scope = CoroutineScope(Dispatchers.IO)
-    private val incoming = ConcurrentHashMap<String, Incoming>()
+    private val incoming = ConcurrentHashMap<Pair<PeerConnection, String>, Incoming>()
 
     /** The fast raw-stream path; big files are handed off to it when a peer key/IP is available. */
     var stream: FileStreamFeature? = null
@@ -55,10 +57,24 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
         val uri: Uri?,          // non-null on Android 10+ (MediaStore)
         val legacyFile: File?,  // non-null on Android 9 and below
     ) {
+        var closed: DisposableHandle? = null
         var nextSeq = 0
         var received = 0L
         var lastPercent = -1
         val pending = sortedMapOf<Int, ByteArray>()
+    }
+
+    private fun abort(inc: Incoming) {
+        runCatching { inc.out.close() }
+        runCatching {
+            if (inc.uri != null) context.contentResolver.delete(inc.uri, null, null)
+            else inc.legacyFile?.delete()
+        }
+        ConduitRuntime.upsertTransfer(
+            TransferUi(inc.transferId, inc.displayName, sending = false, inc.received, inc.total, failed = true),
+        )
+        ConduitRuntime.lastEvent.value = "Couldn't download ${inc.displayName}"
+        autoRemove(inc.transferId)
     }
 
     private fun autoRemove(id: String) {
@@ -68,6 +84,10 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
     // ---- Sending --------------------------------------------------------------
 
     fun sendFile(deviceId: String, uri: Uri) {
+        node.authenticatedSessionFor(deviceId)?.let { sendFile(it, uri) }
+    }
+
+    internal fun sendFile(session: PeerConnection, uri: Uri) {
         scope.launch {
             var transferId: String? = null
             var name = "file"
@@ -77,17 +97,17 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
 
                 // Big files take the fast raw-stream path when we can reach the peer directly.
                 val s = stream
-                if (s != null && size >= STREAM_THRESHOLD && s.canStream(deviceId)) {
-                    s.sendFile(deviceId, uri, name, size)
+                if (s != null && size >= STREAM_THRESHOLD && session.remoteAddress != null && session.isAuthenticated) {
+                    s.sendFile(session, uri, name, size)
                     return@launch
                 }
 
                 val id = UUID.randomUUID().toString().replace("-", "")
                 transferId = id
-                log.i("Sending $name ($size bytes) to $deviceId")
+                log.i("Sending $name ($size bytes) to ${session.peer?.deviceId}")
                 ConduitRuntime.upsertTransfer(TransferUi(id, name, sending = true, 0, size))
 
-                node.sendTo(deviceId, Packet.create(PacketType.FILE_OFFER) {
+                session.sendAuthenticated(Packet.create(PacketType.FILE_OFFER) {
                     put("transferId", id); put("name", name)
                     put("size", size); put("mime", "application/octet-stream")
                 })
@@ -106,7 +126,7 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
                         sha.update(buffer, 0, read)
                         val b64 = Base64.encodeToString(buffer.copyOf(read), Base64.NO_WRAP)
                         val thisSeq = seq++
-                        node.sendTo(deviceId, Packet.create(PacketType.FILE_CHUNK) {
+                        session.sendAuthenticated(Packet.create(PacketType.FILE_CHUNK) {
                             put("transferId", id); put("seq", thisSeq); put("dataB64", b64)
                         })
                         sent += read
@@ -118,7 +138,7 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
                     }
                 }
                 val hash = sha.digest().joinToString("") { "%02x".format(it) }
-                node.sendTo(deviceId, Packet.create(PacketType.FILE_COMPLETE) {
+                session.sendAuthenticated(Packet.create(PacketType.FILE_COMPLETE) {
                     put("transferId", id); put("ok", true); put("sha256", hash)
                 })
                 ConduitRuntime.upsertTransfer(TransferUi(id, name, sending = true, size, size, done = true))
@@ -130,7 +150,7 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
                 if (id != null) {
                     // Tell the receiver we failed so it doesn't hang at 0%.
                     try {
-                        node.sendTo(deviceId, Packet.create(PacketType.FILE_COMPLETE) {
+                        session.sendAuthenticated(Packet.create(PacketType.FILE_COMPLETE) {
                             put("transferId", id); put("ok", false)
                         })
                     } catch (_: Exception) {}
@@ -143,16 +163,18 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
 
     // ---- Receiving ------------------------------------------------------------
 
-    fun handle(packet: Packet) {
+    internal fun handle(packet: Packet, session: PeerConnection) {
         when (packet.type) {
-            PacketType.FILE_OFFER -> begin(packet)
-            PacketType.FILE_CHUNK -> chunk(packet)
-            PacketType.FILE_COMPLETE -> complete(packet)
+            PacketType.FILE_OFFER -> begin(packet, session)
+            PacketType.FILE_CHUNK -> chunk(packet, session)
+            PacketType.FILE_COMPLETE -> complete(packet, session)
         }
     }
 
-    private fun begin(packet: Packet) {
+    private fun begin(packet: Packet, session: PeerConnection) {
         val transferId = packet.getString("transferId") ?: return
+        val entry = session to transferId
+        if (session.closed.isCompleted || incoming.containsKey(entry)) return
         val name = File(packet.getString("name") ?: "conduit-file").name
         val size = packet.getLong("size")
         val mime = packet.getString("mime")?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
@@ -176,53 +198,53 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
                 val dest = uniqueFile(File(dir, name))
                 Incoming(transferId, name, size, FileOutputStream(dest), null, dest)
             }
-            incoming[transferId] = inc
+            incoming[entry] = inc
             log.i("Receiving $name → Downloads")
             ConduitRuntime.upsertTransfer(TransferUi(transferId, name, sending = false, 0, size))
+            inc.closed = session.closed.invokeOnCompletion {
+                scope.launch {
+                    synchronized(inc) { if (incoming.remove(entry, inc)) abort(inc) }
+                }
+            }
         } catch (e: Exception) {
             log.e(e, "Failed to start receiving $name")
         }
     }
 
-    private fun chunk(packet: Packet) {
+    private fun chunk(packet: Packet, session: PeerConnection) {
         val transferId = packet.getString("transferId") ?: return
-        val inc = incoming[transferId] ?: return
-        val seq = packet.getInt("seq")
-        val data = Base64.decode(packet.getString("dataB64") ?: "", Base64.NO_WRAP)
-        inc.pending[seq] = data
-        while (inc.pending.containsKey(inc.nextSeq)) {
-            val bytes = inc.pending.remove(inc.nextSeq)!!
-            inc.out.write(bytes)
-            inc.received += bytes.size
-            inc.nextSeq++
-        }
-        val pct = if (inc.total > 0) ((inc.received * 100) / inc.total).toInt() else 0
-        if (pct != inc.lastPercent) {
-            inc.lastPercent = pct
-            ConduitRuntime.upsertTransfer(
-                TransferUi(inc.transferId, inc.displayName, sending = false, inc.received, inc.total),
-            )
+        val inc = incoming[session to transferId] ?: return
+        synchronized(inc) {
+            if (session.closed.isCompleted) return
+            val seq = packet.getInt("seq")
+            val data = Base64.decode(packet.getString("dataB64") ?: "", Base64.NO_WRAP)
+            inc.pending[seq] = data
+            while (inc.pending.containsKey(inc.nextSeq)) {
+                val bytes = inc.pending.remove(inc.nextSeq)!!
+                inc.out.write(bytes)
+                inc.received += bytes.size
+                inc.nextSeq++
+            }
+            val pct = if (inc.total > 0) ((inc.received * 100) / inc.total).toInt() else 0
+            if (pct != inc.lastPercent) {
+                inc.lastPercent = pct
+                ConduitRuntime.upsertTransfer(
+                    TransferUi(inc.transferId, inc.displayName, sending = false, inc.received, inc.total),
+                )
+            }
         }
     }
 
-    private fun complete(packet: Packet) {
+    private fun complete(packet: Packet, session: PeerConnection) {
         val transferId = packet.getString("transferId") ?: return
-        val inc = incoming.remove(transferId) ?: return
+        val inc = incoming.remove(session to transferId) ?: return
+        inc.closed?.dispose()
 
         // The sender couldn't read the file (e.g. a locked system file) — clean up and fail, so the
         // receiver never hangs at "Receiving 0%".
         if (!packet.getBool("ok", true)) {
-            try { inc.out.close() } catch (_: Exception) {}
-            try {
-                if (inc.uri != null) context.contentResolver.delete(inc.uri, null, null)
-                else inc.legacyFile?.delete()
-            } catch (_: Exception) {}
             log.w("Sender reported failure for ${inc.displayName}")
-            ConduitRuntime.upsertTransfer(
-                TransferUi(inc.transferId, inc.displayName, sending = false, inc.received, inc.total, failed = true),
-            )
-            ConduitRuntime.lastEvent.value = "Couldn't download ${inc.displayName}"
-            autoRemove(inc.transferId)
+            abort(inc)
             return
         }
 

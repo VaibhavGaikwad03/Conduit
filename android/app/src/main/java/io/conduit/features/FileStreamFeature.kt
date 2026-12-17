@@ -10,6 +10,7 @@ import io.conduit.logging.ConduitLog
 import io.conduit.model.Ports
 import io.conduit.network.ConduitNode
 import io.conduit.network.FrameCodec
+import io.conduit.network.PeerConnection
 import io.conduit.network.SessionCipher
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
@@ -17,6 +18,9 @@ import io.conduit.runtime.ConduitRuntime
 import io.conduit.runtime.TransferUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -45,15 +49,12 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
     private val log = ConduitLog.tag("FileStream")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: ServerSocket? = null
+    private val sockets = mutableSetOf<Socket>()
 
     // Offers announced (file-offer{stream}) whose raw stream hasn't connected yet, keyed by transferId.
     private val pending = ConcurrentHashMap<String, Pending>()
 
-    private data class Pending(val senderDeviceId: String, val name: String, val size: Long)
-
-    /** True when we have what we need (key + IP) to stream to this peer. */
-    fun canStream(deviceId: String): Boolean =
-        node.sessionKeyFor(deviceId) != null && node.ipFor(deviceId) != null
+    private data class Pending(val session: PeerConnection, val name: String, val size: Long)
 
     fun start() {
         val s = ServerSocket().apply {
@@ -65,21 +66,37 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
         log.i("File stream listener started on ${Ports.FILE_STREAM}")
     }
 
-    fun stop() {
+    fun stop() = synchronized(sockets) {
         runCatching { server?.close() }
+        for (socket in sockets) runCatching { socket.close() }
+        scope.cancel()
+        pending.clear()
     }
 
+    private fun track(socket: Socket): Boolean = synchronized(sockets) {
+        if (scope.isActive) sockets.add(socket) else {
+            socket.close()
+            false
+        }
+    }
+
+    private fun untrack(socket: Socket) { synchronized(sockets) { sockets.remove(socket) } }
+
+    private fun closeWithSession(socket: Socket, session: PeerConnection): DisposableHandle =
+        session.closed.invokeOnCompletion { runCatching { socket.close() } }
+
     /** A peer announced (via file-offer{stream}) that it's about to stream this file to us. */
-    fun registerIncoming(transferId: String, senderDeviceId: String, name: String, size: Long) {
+    internal fun registerIncoming(transferId: String, session: PeerConnection, name: String, size: Long) {
         if (transferId.isEmpty()) return
         val cleanName = File(name).name
-        pending[transferId] = Pending(senderDeviceId, cleanName, size)
+        val offer = Pending(session, cleanName, size)
+        if (session.closed.isCompleted || pending.putIfAbsent(transferId, offer) != null) return
         ConduitRuntime.upsertTransfer(TransferUi(transferId, cleanName, sending = false, 0, size))
         // If the raw stream never arrives, don't leave the UI stuck at 0%.
         scope.launch {
-            delay(20_000)
-            if (pending.remove(transferId) != null) {
-                log.w("Stream for $cleanName never arrived")
+            withTimeoutOrNull(20_000) { session.closed.await() }
+            if (pending.remove(transferId, offer)) {
+                log.w("Stream offer expired or session ended")
                 ConduitRuntime.upsertTransfer(TransferUi(transferId, cleanName, sending = false, 0, size, failed = true))
                 autoRemove(transferId)
             }
@@ -89,54 +106,60 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
     // ---- Sending --------------------------------------------------------------
 
     /** Announces the file, then streams its bytes raw + encrypted to the peer's stream port. */
-    fun sendFile(deviceId: String, uri: Uri, name: String, size: Long) {
+    internal fun sendFile(session: PeerConnection, uri: Uri, name: String, size: Long) {
         scope.launch {
-            val key = node.sessionKeyFor(deviceId)
-            val ip = node.ipFor(deviceId)
+            val key = session.fileStreamKey
+            val ip = session.remoteAddress
             if (key == null || ip == null) {
-                log.w("No key/ip for $deviceId; can't stream $name")
+                log.w("Authenticated session ended before file stream could open")
                 return@launch
             }
             val transferId = UUID.randomUUID().toString().replace("-", "")
             ConduitRuntime.upsertTransfer(TransferUi(transferId, name, sending = true, 0, size))
-            log.i("Streaming $name ($size bytes) to $deviceId")
-
-            node.sendTo(deviceId, Packet.create(PacketType.FILE_OFFER) {
-                put("transferId", transferId); put("name", name)
-                put("size", size); put("mime", "application/octet-stream")
-                put("stream", true)
-            })
+            log.i("Streaming $name ($size bytes) to ${session.peer?.deviceId}")
 
             try {
+                session.sendAuthenticated(Packet.create(PacketType.FILE_OFFER) {
+                    put("transferId", transferId); put("name", name)
+                    put("size", size); put("mime", "application/octet-stream")
+                    put("stream", true)
+                })
                 Socket().use { sock ->
-                    sock.connect(InetSocketAddress(ip, Ports.FILE_STREAM), 5000)
-                    sock.sendBufferSize = 1 shl 20
-                    val out = BufferedOutputStream(sock.getOutputStream())
-                    FrameCodec.writeFrame(out, MAGIC)
-                    FrameCodec.writeFrame(out, node.self.deviceId.toByteArray())
-                    FrameCodec.writeFrame(out, transferId.toByteArray())
+                    if (!track(sock)) return@launch
+                    val registration = closeWithSession(sock, session)
+                    try {
+                        sock.connect(InetSocketAddress(ip, Ports.FILE_STREAM), 5000)
+                        sock.sendBufferSize = 1 shl 20
+                        val out = BufferedOutputStream(sock.getOutputStream())
+                        FrameCodec.writeFrame(out, MAGIC)
+                        FrameCodec.writeFrame(out, node.self.deviceId.toByteArray())
+                        FrameCodec.writeFrame(out, transferId.toByteArray())
 
-                    val cipher = SessionCipher(key)
-                    val input = context.contentResolver.openInputStream(uri)
-                        ?: throw java.io.IOException("Can't open $uri")
-                    BufferedInputStream(input).use { stream ->
-                        val buf = ByteArray(BLOCK)
-                        var sent = 0L
-                        var lastPct = -1
-                        while (true) {
-                            val n = readBlock(stream, buf)
-                            if (n <= 0) break
-                            val plain = if (n == buf.size) buf else buf.copyOf(n)
-                            FrameCodec.writeFrame(out, cipher.encrypt(plain))
-                            sent += n
-                            val pct = if (size > 0) ((sent * 100) / size).toInt() else 0
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                ConduitRuntime.upsertTransfer(TransferUi(transferId, name, sending = true, sent, size))
+                        val cipher = SessionCipher(key)
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: throw java.io.IOException("Can't open $uri")
+                        BufferedInputStream(input).use { stream ->
+                            val buf = ByteArray(BLOCK)
+                            var sent = 0L
+                            var lastPct = -1
+                            while (true) {
+                                val n = readBlock(stream, buf)
+                                if (n <= 0) break
+                                val plain = if (n == buf.size) buf else buf.copyOf(n)
+                                FrameCodec.writeFrame(out, cipher.encrypt(plain))
+                                sent += n
+                                val pct = if (size > 0) ((sent * 100) / size).toInt() else 0
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    ConduitRuntime.upsertTransfer(TransferUi(transferId, name, sending = true, sent, size))
+                                }
                             }
+                            FrameCodec.writeFrame(out, ByteArray(0)) // end of stream
+                            out.flush()
                         }
-                        FrameCodec.writeFrame(out, ByteArray(0)) // end of stream
-                        out.flush()
+                    } finally {
+                        registration.dispose()
+                        untrack(sock)
                     }
                 }
                 ConduitRuntime.upsertTransfer(TransferUi(transferId, name, sending = true, size, size, done = true))
@@ -153,12 +176,15 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
     // ---- Receiving ------------------------------------------------------------
 
     private fun acceptLoop(s: ServerSocket) {
-        while (scope.isActive) {
+        while (scope.isActive && !s.isClosed) {
             try {
                 val client = s.accept()
-                scope.launch { handleIncoming(client) }
+                if (track(client)) {
+                    val job = scope.launch { handleIncoming(client) }
+                    job.invokeOnCompletion { untrack(client); runCatching { client.close() } }
+                }
             } catch (e: Exception) {
-                if (scope.isActive) log.w(e, "File stream accept error")
+                if (scope.isActive && !s.isClosed) log.w(e, "File stream accept error")
             }
         }
     }
@@ -167,8 +193,11 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
         var out: OutputStream? = null
         var uri: Uri? = null
         var legacy: File? = null
+        var registration: DisposableHandle? = null
+        var accepted: Pair<String, Pending>? = null
         try {
             socket.use { sock ->
+                sock.soTimeout = 5_000
                 sock.receiveBufferSize = 1 shl 20
                 val input = BufferedInputStream(sock.getInputStream())
                 val magic = FrameCodec.readFrame(input)
@@ -176,15 +205,13 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
                 val senderId = String(FrameCodec.readFrame(input) ?: return)
                 val transferId = String(FrameCodec.readFrame(input) ?: return)
 
-                val p = waitForOffer(transferId) ?: run {
-                    log.w("Stream for unknown transfer $transferId — dropping")
-                    return
-                }
-                pending.remove(transferId)
-
-                val key = node.sessionKeyFor(senderId) ?: run {
-                    log.w("No key for stream sender $senderId"); return
-                }
+                val session = node.authenticatedSessionFor(senderId) ?: return
+                val key = session.fileStreamKey ?: return
+                registration = closeWithSession(sock, session)
+                val p = waitForOffer(transferId, session) ?: return
+                if (p.session !== session || !pending.remove(transferId, p)) return
+                accepted = transferId to p
+                sock.soTimeout = 0
                 val cipher = SessionCipher(key)
 
                 // Open a Downloads sink (MediaStore on Q+, a public file on older Android).
@@ -223,6 +250,7 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
                         ConduitRuntime.upsertTransfer(TransferUi(transferId, p.name, sending = false, received, p.size))
                     }
                 }
+                if (session.closed.isCompleted) throw java.io.IOException("Authenticated session ended")
                 sink.flush()
                 out!!.close()
                 out = null
@@ -245,11 +273,18 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
             log.e(e, "File stream receive failed")
             runCatching { out?.close() }
             discard(uri, legacy)
+            accepted?.let { (id, p) ->
+                ConduitRuntime.upsertTransfer(TransferUi(id, p.name, sending = false, 0, p.size, failed = true))
+                autoRemove(id)
+            }
+        } finally {
+            registration?.dispose()
         }
     }
 
-    private suspend fun waitForOffer(transferId: String): Pending? {
+    private suspend fun waitForOffer(transferId: String, session: PeerConnection): Pending? {
         repeat(50) { // up to ~5s — the offer may race the stream connection
+            if (session.closed.isCompleted) return null
             pending[transferId]?.let { return it }
             delay(100)
         }
