@@ -23,8 +23,10 @@ import android.widget.TextView
 import android.widget.Toast
 import io.conduit.logging.ConduitLog
 import io.conduit.network.VideoKind
+import io.conduit.network.SendStatus
 import io.conduit.network.VideoRequest
 import io.conduit.network.VideoTransport
+import kotlinx.coroutines.runBlocking
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import io.conduit.runtime.ConduitRuntime
@@ -178,7 +180,14 @@ class DesktopMirrorActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         running = false
-        request?.let { ConduitRuntime.node?.sendVideo(it, Packet.create(PacketType.DESKTOP_STOP)) }
+        cancelLongPress()
+        cancelTpLongPress()
+        if (leftDown) pc { put("action", "up"); put("button", "left") }
+        request?.let {
+            ConduitRuntime.node?.sendVideo(it, Packet.create(PacketType.DESKTOP_STOP))?.onComplete { result ->
+                if (result != SendStatus.TRANSMITTED) log.d("Desktop stop send ended (result=$result)")
+            }
+        }
         try { serverSocket?.close() } catch (_: Exception) {}
         try { stream?.close() } catch (_: IOException) {}
         receiver?.interrupt()
@@ -206,8 +215,13 @@ class DesktopMirrorActivity : Activity() {
                 server.bind(InetSocketAddress(PORT))
 
                 // Now that we're listening, ask the PC to connect and stream.
-                if (!running || !request.active || ConduitRuntime.node?.sendVideo(request,
-                    Packet.create(PacketType.DESKTOP_START) { put("port", PORT) }) != true) return@thread
+                if (!running || !request.active) return@thread
+                val sent = ConduitRuntime.node?.sendVideo(request,
+                    Packet.create(PacketType.DESKTOP_START) { put("port", PORT) })
+                if (sent == null || runBlocking { sent.await() } != SendStatus.TRANSMITTED) {
+                    finishWithToast("Couldn't request desktop sharing")
+                    return@thread
+                }
 
                 VideoTransport.accept(server, request).use { video ->
                     stream = video
@@ -501,7 +515,7 @@ class DesktopMirrorActivity : Activity() {
 
     private fun pc(build: JSONObject.() -> Unit) {
         val id = deviceId ?: return
-        ConduitRuntime.node?.sendTo(id, Packet.create(PacketType.PC_INPUT, build))
+        ConduitRuntime.send(id, Packet.create(PacketType.PC_INPUT, build))
     }
 
     private fun finishWithToast(msg: String) {

@@ -24,14 +24,15 @@ public static class FrameCodec
     }
 
     /// <summary>Reads one full frame. Returns null on clean end-of-stream.</summary>
-    public static async Task<byte[]?> ReadFrameAsync(Stream stream, CancellationToken ct)
+    public static async Task<byte[]?> ReadFrameAsync(Stream stream, CancellationToken ct,
+        int maxSize = MaxFrameSize, int minSize = 0)
     {
         var header = await ReadExactAsync(stream, 4, ct).ConfigureAwait(false);
         if (header is null) return null;
 
         uint len = BinaryPrimitives.ReadUInt32BigEndian(header);
-        if (len > MaxFrameSize)
-            throw new InvalidDataException($"Declared frame size {len} exceeds max {MaxFrameSize}");
+        if (len < minSize || len > maxSize)
+            throw new InvalidDataException($"Declared frame size {len} is outside {minSize}–{maxSize} bytes");
         if (len == 0) return [];
 
         var payload = await ReadExactAsync(stream, (int)len, ct).ConfigureAwait(false);

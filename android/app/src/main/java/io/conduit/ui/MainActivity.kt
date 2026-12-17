@@ -265,36 +265,33 @@ private fun ConduitScreen(
             ConduitRuntime.lastEvent.value = "Clipboard is empty"
             return
         }
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             device.deviceId,
             Packet.create(PacketType.CLIPBOARD) { put("content", text); put("contentType", "text") },
-        ) ?: false
-        ConduitRuntime.lastEvent.value =
-            if (ok) "Clipboard sent to ${device.name}" else "Not connected to ${device.name}"
+            "Clipboard sent to ${device.name}",
+        )
     }
 
     fun sendMediaCommand(device: DeviceInfo, command: String, value: Double? = null) {
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             device.deviceId,
             Packet.create(PacketType.MEDIA_COMMAND) {
                 put("command", command)
                 if (value != null) put("value", value)
             },
-        ) ?: false
-        if (!ok) ConduitRuntime.lastEvent.value = "Not connected to ${device.name}"
+        )
     }
 
     fun sendRemoteCommand(device: DeviceInfo, command: String) {
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             device.deviceId,
             Packet.create(PacketType.REMOTE_COMMAND) { put("command", command) },
-        ) ?: false
-        if (!ok) ConduitRuntime.lastEvent.value = "Not connected to ${device.name}"
+        )
     }
 
     // Drive the PC mouse/keyboard from the phone. Movement is relative (dx/dy), like a trackpad.
     fun sendPcInput(device: DeviceInfo, build: org.json.JSONObject.() -> Unit) {
-        ConduitRuntime.node?.sendTo(device.deviceId, Packet.create(PacketType.PC_INPUT, build))
+        ConduitRuntime.send(device.deviceId, Packet.create(PacketType.PC_INPUT, build))
     }
 
     // Open the full-screen PC-desktop viewer, which mirrors the PC's screen here and sends touches
@@ -328,36 +325,34 @@ private fun ConduitScreen(
         }
         val requestId = UUID.randomUUID().toString().replace("-", "")
         ConduitRuntime.beginSearch(requestId, device.deviceId)
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             device.deviceId,
             Packet.create(PacketType.FILE_SEARCH) {
                 put("requestId", requestId)
                 put("query", q)
             },
-        ) ?: false
-        if (!ok) ConduitRuntime.lastEvent.value = "Not connected to ${device.name}"
+            onFailure = { ConduitRuntime.searchSendFailed(requestId) },
+        )
     }
 
     fun downloadResult(result: SearchResultUi) {
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             result.deviceId,
             Packet.create(PacketType.FILE_REQUEST) { put("id", result.id) },
-        ) ?: false
-        ConduitRuntime.lastEvent.value =
-            if (ok) "Requesting ${result.name}…" else "Not connected"
+            "Requesting ${result.name}…",
+        )
     }
 
     // ---- Remote file browser (this phone browsing the PC's folders) ----
 
     fun sendDirList(device: DeviceInfo, requestId: String, token: String) {
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             device.deviceId,
             Packet.create(PacketType.DIR_LIST) {
                 put("requestId", requestId)
                 put("token", token)
             },
-        ) ?: false
-        if (!ok) ConduitRuntime.lastEvent.value = "Not connected to ${device.name}"
+        )
     }
 
     fun browsePc(device: DeviceInfo) = sendDirList(device, ConduitRuntime.startBrowse(), "")
@@ -371,23 +366,21 @@ private fun ConduitScreen(
     }
 
     fun downloadBrowseFile(device: DeviceInfo, entry: BrowseEntryUi) {
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             device.deviceId,
             Packet.create(PacketType.FILE_REQUEST) { put("id", entry.token) },
-        ) ?: false
-        ConduitRuntime.lastEvent.value =
-            if (ok) "Requesting ${entry.name}…" else "Not connected"
+            "Requesting ${entry.name}…",
+        )
     }
 
     fun openLinkOnPc(device: DeviceInfo, url: String) {
         val u = url.trim()
         if (u.isEmpty()) return
-        val ok = ConduitRuntime.node?.sendTo(
+        ConduitRuntime.send(
             device.deviceId,
             Packet.create(PacketType.OPEN_LINK) { put("url", u) },
-        ) ?: false
-        ConduitRuntime.lastEvent.value =
-            if (ok) "Opening link on ${device.name}…" else "Not connected to ${device.name}"
+            "Opening link on ${device.name}…",
+        )
     }
 
     fun pairOrConnect(device: DeviceInfo) {

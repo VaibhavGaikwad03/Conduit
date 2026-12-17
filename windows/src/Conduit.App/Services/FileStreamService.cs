@@ -178,10 +178,10 @@ public sealed class FileStreamService
             using var header = CancellationTokenSource.CreateLinkedTokenSource(ct);
             header.CancelAfter(TimeSpan.FromSeconds(5));
             await using var net = client.GetStream();
-            var magic = await FrameCodec.ReadFrameAsync(net, header.Token);
+            var magic = await FrameCodec.ReadFrameAsync(net, header.Token, Magic.Length, Magic.Length);
             if (magic is null || !magic.AsSpan().SequenceEqual(Magic)) return;
-            var senderId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token) ?? []);
-            var transferId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token) ?? []);
+            var senderId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token, 1024, 1) ?? []);
+            var transferId = Encoding.UTF8.GetString(await FrameCodec.ReadFrameAsync(net, header.Token, 1024, 1) ?? []);
 
             var session = _node.AuthenticatedSessionFor(senderId);
             var key = session?.FileStreamKey;
@@ -202,7 +202,7 @@ public sealed class FileStreamService
             int lastPercent = -1;
             while (true)
             {
-                var frame = await FrameCodec.ReadFrameAsync(net, ct);
+                var frame = await FrameCodec.ReadFrameAsync(net, ct, BlockSize + SessionCipher.Overhead);
                 if (frame is null || frame.Length == 0) break; // clean close or end marker
                 byte[] plain = cipher.Decrypt(frame);
                 await fs.WriteAsync(plain, ct);

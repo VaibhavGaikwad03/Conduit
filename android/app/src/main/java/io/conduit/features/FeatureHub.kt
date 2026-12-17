@@ -15,6 +15,8 @@ import io.conduit.runtime.ConduitRuntime
 import io.conduit.runtime.SearchResultUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
@@ -38,13 +40,13 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
     val battery = BatteryFeature(context, node)
     val status = DeviceStatusFeature(context, node)
     val remote = RemoteCommandFeature(context)
-    val sms = SmsFeature(context, node)
+    val sms = SmsFeature(context)
     val webcam = WebcamStreamer(context)
     val screen = ScreenStreamer(context)
     val fileSearch = FileSearchFeature(context)
 
     // Searches we're serving for the peer run off the read loop so a cancel can abort them mid-walk.
-    private val searchScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val featureScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val searches = ConcurrentHashMap<Pair<PeerConnection, String>, AtomicBoolean>()
 
     fun start() {
@@ -65,7 +67,7 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
 
     fun stop() {
         node.onPacket = null
-        searchScope.cancel()
+        featureScope.cancel()
         battery.stop()
         status.stop()
         mediaState.stop()
@@ -95,7 +97,7 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
                 PacketType.FILE_CHUNK, PacketType.FILE_COMPLETE -> files.handle(packet, session)
                 PacketType.NOTIFICATION_ACTION -> ConduitNotificationListener.instance?.handleAction(packet)
                 PacketType.SMS_SEND -> sms.send(packet.getString("address") ?: "", packet.getString("body") ?: "")
-                PacketType.SMS_LIST -> sms.sendThreadList()
+                PacketType.SMS_LIST -> launchFeature(session, packet.type) { sms.sendThreadList(session) }
                 PacketType.WEBCAM_START -> peer.ipAddress?.let { ip ->
                     if (packet.body.opt("port") != 5463) return
                     val request = video?.accept(VideoKind.WEBCAM, packet) ?: return
@@ -116,7 +118,7 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
                 PacketType.FILE_SEARCH_CANCEL -> handleFileSearchCancel(session, packet)
                 PacketType.FILE_REQUEST -> {
                     val uri = fileSearch.resolve(packet.getString("id") ?: "")
-                    if (uri != null) files.sendFile(session, uri)
+                    if (uri != null) launchFeature(session, packet.type) { files.sendFile(session, uri).join() }
                     else log.w("file-request for unknown id ignored")
                 }
                 PacketType.DIR_LIST -> handleDirList(session, packet)
@@ -127,6 +129,21 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
         } catch (e: Exception) {
             log.e(e, "Error handling ${packet.type} from ${peer.name}")
         }
+    }
+
+    private fun launchFeature(session: PeerConnection, type: String, work: suspend () -> Unit): Job? {
+        if (!session.isAuthenticated) return null
+        if (!session.featureWork.tryAcquire()) {
+            session.close("feature-work-overload")
+            return null
+        }
+        return featureScope.launch {
+            try { if (session.isAuthenticated) work() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (session.isAuthenticated) log.w("Feature $type failed (errorType=${e.javaClass.simpleName})")
+            }
+        }.also { job -> job.invokeOnCompletion { session.featureWork.release() } }
     }
 
     /** Route a remote-input packet to the accessibility service, prompting to enable it if needed. */
@@ -182,10 +199,10 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
         val id = session to requestId
         val cancelled = AtomicBoolean()
         if (searches.putIfAbsent(id, cancelled) != null) return
-        val job = searchScope.launch {
+        val job = launchFeature(session, packet.type) work@{
             val (results, truncated) = fileSearch.search(query) { session.closed.isCompleted || cancelled.get() }
-            if (cancelled.get() || !session.isAuthenticated) return@launch
-            session.send(Packet.create(PacketType.FILE_SEARCH_RESULT) {
+            if (cancelled.get() || !session.isAuthenticated) return@work
+            session.sendAuthenticated(Packet.create(PacketType.FILE_SEARCH_RESULT) {
                 put("requestId", requestId)
                 put("truncated", truncated)
                 put("results", JSONArray().apply {
@@ -198,7 +215,8 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
                 })
             })
         }
-        job.invokeOnCompletion { searches.remove(id, cancelled) }
+        if (job == null) searches.remove(id, cancelled)
+        else job.invokeOnCompletion { searches.remove(id, cancelled) }
     }
 
     /** Peer asked us to stop a search it started — abort the matching in-flight walk. */
@@ -214,11 +232,9 @@ class FeatureHub(private val context: Context, private val node: ConduitNode) {
     private fun handleDirList(session: PeerConnection, packet: Packet) {
         val requestId = packet.getString("requestId") ?: ""
         val token = packet.getString("token") ?: ""
-        searchScope.launch {
-            if (!session.isAuthenticated) return@launch
+        launchFeature(session, packet.type) {
             val listing = fileSearch.listDir(token)
-            if (!session.isAuthenticated) return@launch
-            session.send(Packet.create(PacketType.DIR_LIST_RESULT) {
+            session.sendAuthenticated(Packet.create(PacketType.DIR_LIST_RESULT) {
                 put("requestId", requestId)
                 put("token", token)
                 put("name", listing.name)

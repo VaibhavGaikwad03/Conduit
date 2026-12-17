@@ -154,8 +154,8 @@ public partial class MainWindow : Window
         if (TargetDevice() is not { } device) return;
         string text = System.Windows.Clipboard.ContainsText() ? System.Windows.Clipboard.GetText() : "";
         if (string.IsNullOrEmpty(text)) { _vm.ShowToast("Clipboard has no text to send."); return; }
-        await _coordinator.SendClipboardAsync(device.DeviceId, text);
-        _vm.ShowToast($"📋  Clipboard sent to {device.Name}");
+        if (ReportSend(await _coordinator.SendClipboardAsync(device.DeviceId, text)))
+            _vm.ShowToast($"📋  Clipboard sent to {device.Name}");
     }
 
     private async void OnSendFile(object sender, RoutedEventArgs e)
@@ -184,7 +184,7 @@ public partial class MainWindow : Window
         if (TargetDevice() is not { } d) return;
         string url = LinkBox.Text?.Trim() ?? "";
         if (url.Length == 0) { _vm.ShowToast("Enter a link to open."); return; }
-        await _coordinator.SendOpenLinkAsync(d.DeviceId, url);
+        if (!ReportSend(await _coordinator.SendOpenLinkAsync(d.DeviceId, url))) return;
         LinkBox.Clear();
         _vm.ShowToast($"🌐  Opening link on {d.Name}…");
     }
@@ -200,7 +200,8 @@ public partial class MainWindow : Window
         }
         var requestId = System.Guid.NewGuid().ToString("N");
         _vm.BeginSearch(requestId);
-        await _coordinator.SendFileSearchAsync(d.DeviceId, query, requestId);
+        if (!ReportSend(await _coordinator.SendFileSearchAsync(d.DeviceId, query, requestId)) &&
+            _vm.ActiveSearchId == requestId) _vm.ClearSearch();
     }
 
     private async void OnClearSearch(object sender, RoutedEventArgs e)
@@ -210,21 +211,21 @@ public partial class MainWindow : Window
         _vm.ClearSearch();
         // Tell the phone to abort the walk it's still running for this search.
         if (requestId is not null && TargetDevice() is { } d)
-            await _coordinator.SendFileSearchCancelAsync(d.DeviceId, requestId);
+            ReportSend(await _coordinator.SendFileSearchCancelAsync(d.DeviceId, requestId));
     }
 
     private async void OnDownloadResult(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: SearchResultRow row }) return;
         if (TargetDevice() is not { } d) return;
-        await _coordinator.SendFileRequestAsync(d.DeviceId, row.Id);
+        ReportSend(await _coordinator.SendFileRequestAsync(d.DeviceId, row.Id));
     }
 
     private async void OnBrowseFiles(object sender, RoutedEventArgs e)
     {
         if (TargetDevice() is not { } d) return;
         var requestId = _vm.StartBrowse();
-        await _coordinator.SendDirListAsync(d.DeviceId, requestId, ""); // empty token = list the roots
+        ReportSend(await _coordinator.SendDirListAsync(d.DeviceId, requestId, "")); // empty token = list the roots
     }
 
     // Open a folder or download a file, depending on the entry the user tapped.
@@ -235,11 +236,11 @@ public partial class MainWindow : Window
         if (row.IsDir)
         {
             var requestId = _vm.Navigate();
-            await _coordinator.SendDirListAsync(d.DeviceId, requestId, row.Token);
+            ReportSend(await _coordinator.SendDirListAsync(d.DeviceId, requestId, row.Token));
         }
         else
         {
-            await _coordinator.SendFileRequestAsync(d.DeviceId, row.Token);
+            ReportSend(await _coordinator.SendFileRequestAsync(d.DeviceId, row.Token));
         }
     }
 
@@ -248,7 +249,7 @@ public partial class MainWindow : Window
         if (TargetDevice() is not { } d) return;
         if (_vm.BrowseParent is not { } parent) return;
         var requestId = _vm.Navigate();
-        await _coordinator.SendDirListAsync(d.DeviceId, requestId, parent);
+        ReportSend(await _coordinator.SendDirListAsync(d.DeviceId, requestId, parent));
     }
 
     private void OnCloseBrowse(object sender, RoutedEventArgs e) => _vm.CloseBrowse();
@@ -256,8 +257,8 @@ public partial class MainWindow : Window
     private async void OnLockPhone(object sender, RoutedEventArgs e)
     {
         if (TargetDevice() is not { } d) return;
-        await _coordinator.SendRemoteCommandAsync(d.DeviceId, "lock");
-        _vm.ShowToast($"🔒  Locking {d.Name}…");
+        if (ReportSend(await _coordinator.SendRemoteCommandAsync(d.DeviceId, "lock")))
+            _vm.ShowToast($"🔒  Locking {d.Name}…");
     }
 
     private bool _ringing;
@@ -266,14 +267,14 @@ public partial class MainWindow : Window
         if (TargetDevice() is not { } d) return;
         if (_ringing)
         {
-            await _coordinator.SendRemoteCommandAsync(d.DeviceId, "ring-stop");
+            if (!ReportSend(await _coordinator.SendRemoteCommandAsync(d.DeviceId, "ring-stop"))) return;
             _ringing = false;
             RingLabel.Text = "Ring phone";
-            _vm.ShowToast($"Stopped ringing {d.Name}");
+            _vm.ShowToast($"Sent stop-ring command to {d.Name}");
         }
         else
         {
-            await _coordinator.SendRemoteCommandAsync(d.DeviceId, "ring");
+            if (!ReportSend(await _coordinator.SendRemoteCommandAsync(d.DeviceId, "ring"))) return;
             _ringing = true;
             RingLabel.Text = "Stop ringing";
             _vm.ShowToast($"Ringing {d.Name}…");
@@ -282,17 +283,23 @@ public partial class MainWindow : Window
 
     private async void OnMediaPrev(object sender, RoutedEventArgs e)
     {
-        if (TargetDevice() is { } d) await _coordinator.SendMediaCommandAsync(d.DeviceId, "prev");
+        if (TargetDevice() is { } d) ReportSend(await _coordinator.SendMediaCommandAsync(d.DeviceId, "prev"));
     }
 
     private async void OnMediaPlayPause(object sender, RoutedEventArgs e)
     {
-        if (TargetDevice() is { } d) await _coordinator.SendMediaCommandAsync(d.DeviceId, "pause");
+        if (TargetDevice() is { } d) ReportSend(await _coordinator.SendMediaCommandAsync(d.DeviceId, "pause"));
     }
 
     private async void OnMediaNext(object sender, RoutedEventArgs e)
     {
-        if (TargetDevice() is { } d) await _coordinator.SendMediaCommandAsync(d.DeviceId, "next");
+        if (TargetDevice() is { } d) ReportSend(await _coordinator.SendMediaCommandAsync(d.DeviceId, "next"));
+    }
+
+    private bool ReportSend(bool transmitted)
+    {
+        if (!transmitted) _vm.ShowToast("Couldn't send to the device.");
+        return transmitted;
     }
 
     // Which phone camera is currently feeding the webcam: "front" (selfie) or "back".

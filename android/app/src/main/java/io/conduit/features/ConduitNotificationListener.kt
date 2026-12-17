@@ -42,7 +42,6 @@ class ConduitNotificationListener : NotificationListenerService() {
             put("text", text)
             put("canReply", false)
         })
-        log.d("Mirrored notification from $appName: $title")
     }
 
     fun handleAction(packet: Packet) {

@@ -28,7 +28,7 @@ object FrameCodec {
     }
 
     /** Reads one full frame, or returns null on clean end-of-stream. */
-    fun readFrame(input: InputStream): ByteArray? {
+    fun readFrame(input: InputStream, maxSize: Int = MAX_FRAME_SIZE, minSize: Int = 0): ByteArray? {
         val din = if (input is DataInputStream) input else DataInputStream(input)
         val header = ByteArray(4)
         val first = input.read()
@@ -40,7 +40,7 @@ object FrameCodec {
             ((header[1].toInt() and 0xFF) shl 16) or
             ((header[2].toInt() and 0xFF) shl 8) or
             (header[3].toInt() and 0xFF)
-        if (len < 0 || len > MAX_FRAME_SIZE) throw IllegalStateException("Bad frame size $len")
+        if (len !in minSize..maxSize) throw java.io.IOException("Bad frame size $len")
         if (len == 0) return ByteArray(0)
 
         val payload = ByteArray(len)

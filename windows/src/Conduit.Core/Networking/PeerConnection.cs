@@ -1,6 +1,7 @@
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
 using Conduit.Core.Logging;
 using Conduit.Core.Models;
 using Conduit.Core.Protocol;
@@ -21,7 +22,10 @@ public sealed class PeerConnection : IAsyncDisposable
     private readonly NetworkStream _stream;
     private readonly CryptoService _crypto;
     private readonly DeviceInfo _self;
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly OutgoingPackets _outgoing;
+    private readonly Channel<(Packet Packet, int Bytes)> _incoming = Channel.CreateBounded<(Packet, int)>(
+        new BoundedChannelOptions(32) { SingleWriter = true });
+    private int _incomingBytes;
     private readonly AppStore _store;
     private readonly string? _expectedPeerId;
     private readonly bool _manualConnect;
@@ -33,8 +37,9 @@ public sealed class PeerConnection : IAsyncDisposable
     private volatile bool _ready;
     private string? _closeReason;
     private volatile PendingHeartbeat? _heartbeat;
-    private sealed record PendingHeartbeat(HeartbeatProbe Probe)
+    private sealed class PendingHeartbeat
     {
+        public volatile HeartbeatProbe? Probe;
         public TaskCompletionSource<long> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
     private volatile SessionCipher? _sendCipher;
@@ -55,7 +60,8 @@ public sealed class PeerConnection : IAsyncDisposable
     internal bool HasPinnedIdentity => Peer is { } peer &&
         _store.GetPaired(peer.DeviceId) is { } paired && paired.PublicKey == PeerPublicKey;
     internal bool IsReady => _ready && IsEncrypted;
-    public bool IsAuthenticated => IsReady && HasPinnedIdentity;
+    public bool IsAuthenticated => State == ConnectionState.Authenticated && IsReady && HasPinnedIdentity;
+    internal Task PairingAcknowledgment { private get; set; } = Task.CompletedTask;
     internal bool RemoteManualConnect { get; private set; }
     internal bool Duplicate { get; private set; }
     private bool SupportsSelection { get; set; }
@@ -69,6 +75,7 @@ public sealed class PeerConnection : IAsyncDisposable
             return ms >= 0 ? TimeSpan.FromMilliseconds(ms) : null;
         }
     }
+    public SendQueueMetrics SendQueue => _outgoing.Metrics;
     private long _roundTripMs = -1;
 
     public byte[]? FileStreamKey => IsAuthenticated ? _fileStreamKey?.ToArray() : null;
@@ -102,6 +109,7 @@ public sealed class PeerConnection : IAsyncDisposable
         _expectedPeerId = expectedPeerId;
         _manualConnect = manualConnect;
         _clock = clock;
+        _outgoing = new OutgoingPackets(clock);
     }
 
     /// <summary>Run the handshake then loop reading packets until the peer disconnects.</summary>
@@ -109,6 +117,8 @@ public sealed class PeerConnection : IAsyncDisposable
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(external, _closed.Token);
         Task? heartbeat = null;
+        Task? writer = null;
+        Task? dispatch = null;
         try
         {
             try
@@ -139,8 +149,12 @@ public sealed class PeerConnection : IAsyncDisposable
             else MarkReady();
             _handshakeFinished.TrySetResult();
             if (!IsReady) return;
+            writer = WriteLoopAsync(lifetime.Token);
+            dispatch = Task.Run(() => DispatchAsync(lifetime.Token), CancellationToken.None);
             heartbeat = HeartbeatAsync(lifetime.Token);
             await ReadLoopAsync(lifetime.Token).ConfigureAwait(false);
+            _incoming.Writer.TryComplete();
+            await dispatch.ConfigureAwait(false);
             Close("remote-eof");
         }
         catch (OperationCanceledException) { /* expected on shutdown */ }
@@ -155,6 +169,8 @@ public sealed class PeerConnection : IAsyncDisposable
             Close(external.IsCancellationRequested ? "shutdown" : "session-ended");
             _handshakeFinished.TrySetResult();
             if (heartbeat is not null) await heartbeat.ConfigureAwait(false);
+            if (writer is not null) await writer.ConfigureAwait(false);
+            if (dispatch is not null) await dispatch.ConfigureAwait(false);
             Disconnected?.Invoke(this, EventArgs.Empty);
         }
     }
@@ -174,7 +190,7 @@ public sealed class PeerConnection : IAsyncDisposable
         });
         byte[] localIdentity = Encoding.UTF8.GetBytes(identity.ToJson());
         await FrameCodec.WriteFrameAsync(_stream, localIdentity, ct).ConfigureAwait(false);
-        var frame = await FrameCodec.ReadFrameAsync(_stream, ct).ConfigureAwait(false)
+        var frame = await FrameCodec.ReadFrameAsync(_stream, ct, PacketScheduling.HandshakeFrameLimit, 1).ConfigureAwait(false)
                     ?? throw new IOException("Peer closed during handshake");
         var packet = Packet.FromJson(Encoding.UTF8.GetString(frame));
         if (packet.Type != PacketType.Identity)
@@ -223,7 +239,8 @@ public sealed class PeerConnection : IAsyncDisposable
         finally { CryptographicOperations.ZeroMemory(sharedKey); }
 
         await FrameCodec.WriteFrameAsync(_stream, sendCipher.Encrypt(KeyConfirmation.ToArray()), ct).ConfigureAwait(false);
-        var proof = await FrameCodec.ReadFrameAsync(_stream, ct).ConfigureAwait(false);
+        int proofSize = KeyConfirmation.Length + SessionCipher.Overhead;
+        var proof = await FrameCodec.ReadFrameAsync(_stream, ct, proofSize, proofSize).ConfigureAwait(false);
         try
         {
             if (proof is null || proof.Length != KeyConfirmation.Length + SessionCipher.Overhead ||
@@ -265,7 +282,7 @@ public sealed class PeerConnection : IAsyncDisposable
         if (ConnectionPolicy.IsSelector(_self.DeviceId, Peer!.DeviceId))
         {
             bool selected = ReserveSession(this);
-            await SendAsync(Packet.Create(ConnectionPolicy.SelectionPacket, b =>
+            await WritePacketAsync(Packet.Create(ConnectionPolicy.SelectionPacket, b =>
             {
                 b["selected"] = selected;
                 b["duplicate"] = Duplicate;
@@ -283,7 +300,7 @@ public sealed class PeerConnection : IAsyncDisposable
         if (decision.GetBool("selected"))
         {
             if (!ReserveSession(this)) return false;
-            await SendAsync(Packet.Create(ConnectionPolicy.SelectionPacket, b => b["ack"] = true), ct)
+            await WritePacketAsync(Packet.Create(ConnectionPolicy.SelectionPacket, b => b["ack"] = true), ct)
                 .ConfigureAwait(false);
             return true;
         }
@@ -294,7 +311,8 @@ public sealed class PeerConnection : IAsyncDisposable
 
     private async Task<Packet?> ReadSelectionAsync(CancellationToken ct)
     {
-        var frame = await FrameCodec.ReadFrameAsync(_stream, ct).ConfigureAwait(false);
+        var frame = await FrameCodec.ReadFrameAsync(_stream, ct, PacketScheduling.HandshakeFrameLimit,
+            SessionCipher.Overhead + 1).ConfigureAwait(false);
         if (frame is null) return null;
         var decision = Packet.FromJson(Encoding.UTF8.GetString(_receiveCipher!.Decrypt(frame)));
         return decision.Type == ConnectionPolicy.SelectionPacket ? decision :
@@ -309,7 +327,7 @@ public sealed class PeerConnection : IAsyncDisposable
         {
             if (!IsEncrypted) return;
             _ready = true;
-            if (IsAuthenticated) MarkAuthenticated();
+            if (HasPinnedIdentity) MarkAuthenticated();
         }
     }
 
@@ -317,7 +335,7 @@ public sealed class PeerConnection : IAsyncDisposable
     {
         lock (_stateLock)
         {
-            if (!IsAuthenticated) return;
+            if (!IsReady || !HasPinnedIdentity) return;
             WasAuthenticated = true;
             Transition(ConnectionState.Authenticated);
         }
@@ -333,7 +351,10 @@ public sealed class PeerConnection : IAsyncDisposable
     {
         while (!ct.IsCancellationRequested)
         {
-            var frame = await FrameCodec.ReadFrameAsync(_stream, ct).ConfigureAwait(false);
+            bool authenticated = State == ConnectionState.Authenticated;
+            var frame = await FrameCodec.ReadFrameAsync(_stream, ct,
+                authenticated ? FrameCodec.MaxFrameSize : PacketScheduling.MaxOutgoingFrame,
+                SessionCipher.Overhead + 1).ConfigureAwait(false);
             if (frame is null)
             {
                 _log.Debug("Peer {Peer} closed the stream", Peer);
@@ -346,16 +367,21 @@ public sealed class PeerConnection : IAsyncDisposable
                 byte[] plain = _receiveCipher!.Decrypt(frame);
                 packet = Packet.FromJson(Encoding.UTF8.GetString(plain));
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is CryptographicException or FormatException or
+                System.Text.Json.JsonException or InvalidOperationException)
             {
-                _log.Error(ex, "Failed to decrypt/parse frame from {Peer}", Peer);
-                continue;
+                Close("invalid-packet");
+                return;
             }
 
             if (packet.Type == PacketType.Ping)
             {
-                await SendAsync(Packet.Create(PacketType.Pong, b => b["replyTo"] = packet.Id), ct)
-                    .ConfigureAwait(false);
+                var reply = Enqueue(Packet.Create(PacketType.Pong, b => b["replyTo"] = packet.Id), waitForSpace: false);
+                if (reply.Admission != SendStatus.Accepted)
+                {
+                    Close("heartbeat-reply-overload");
+                    return;
+                }
                 continue;
             }
             if (packet.Type == PacketType.Pong)
@@ -367,13 +393,39 @@ public sealed class PeerConnection : IAsyncDisposable
                     if (packet.Body["replyTo"] is not System.Text.Json.Nodes.JsonValue value ||
                         !value.TryGetValue(out replyTo) || replyTo is null) continue;
                 }
-                if (pending?.Probe.RoundTripMs(replyTo, NowMs()) is { } ms)
+                if (pending?.Probe?.RoundTripMs(replyTo, NowMs()) is { } ms)
                     pending.Reply.TrySetResult(ms);
                 continue;
             }
 
-            _log.Verbose("Recv {Type} from {Peer}", packet.Type, Peer);
-            PacketReceived?.Invoke(this, packet);
+            int dispatchLimit = authenticated ? FrameCodec.MaxFrameSize : 2 * PacketScheduling.MaxOutgoingFrame;
+            if (Interlocked.Add(ref _incomingBytes, frame.Length) <= dispatchLimit &&
+                _incoming.Writer.TryWrite((packet, frame.Length))) continue;
+            Interlocked.Add(ref _incomingBytes, -frame.Length);
+            Close("packet-dispatch-overload");
+            return;
+        }
+    }
+
+    private async Task DispatchAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var (packet, bytes) in _incoming.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                try
+                {
+                    if (IsReady) PacketReceived?.Invoke(this, packet);
+                    await PairingAcknowledgment.WaitAsync(ct).ConfigureAwait(false);
+                }
+                finally { Interlocked.Add(ref _incomingBytes, -bytes); }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _log.Warning("Packet dispatch failed for {DeviceId} ({ErrorType})", Peer?.DeviceId, ex.GetType().Name);
+            Close("packet-dispatch-failed");
         }
     }
 
@@ -394,14 +446,16 @@ public sealed class PeerConnection : IAsyncDisposable
                     return;
                 }
                 var ping = Packet.Create(PacketType.Ping);
-                var pending = new PendingHeartbeat(new HeartbeatProbe(ping.Id, NowMs(), !SupportsSelection));
+                var pending = new PendingHeartbeat();
                 _heartbeat = pending;
                 using var timeout = new CancellationTokenSource(
                     TimeSpan.FromMilliseconds(ConnectionPolicy.HeartbeatTimeoutMs), _clock);
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
                 try
                 {
-                    await SendFrameAsync(ping, deadline.Token, closeOnCancellation: false).ConfigureAwait(false);
+                    var send = Enqueue(ping, waitForSpace: false,
+                        starting: () => pending.Probe = new HeartbeatProbe(ping.Id, NowMs(), !SupportsSelection));
+                    RequireTransmitted(await send.Completion.WaitAsync(deadline.Token).ConfigureAwait(false));
                     long ms = await pending.Reply.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
                     Interlocked.Exchange(ref _roundTripMs, ms);
                     _log.Debug("Heartbeat acknowledged for {DeviceId} in {RoundTripMs} ms", Peer?.DeviceId, ms);
@@ -424,41 +478,57 @@ public sealed class PeerConnection : IAsyncDisposable
         }
     }
 
-    /// <summary>Encrypt and send a packet to the peer.</summary>
-    public async Task SendAsync(Packet packet, CancellationToken ct = default)
-    {
-        if (!IsEncrypted)
-            throw new InvalidOperationException("Cannot send before handshake completes");
-        try { await SendFrameAsync(packet, ct).ConfigureAwait(false); }
-        catch (IOException) { Close("write-failed"); throw; }
-    }
+    public PacketSend Enqueue(Packet packet, bool waitForSpace = true) => Enqueue(packet, waitForSpace, null);
 
-    public Task SendAuthenticatedAsync(Packet packet)
+    private PacketSend Enqueue(Packet packet, bool waitForSpace, Action? starting) => IsReady
+        ? _outgoing.Submit(packet, waitForSpace, starting: starting)
+        : PacketSend.Ended(IsConnected ? SendStatus.Rejected : SendStatus.Cancelled);
+
+    public Task<SendStatus> SendResultAsync(Packet packet, CancellationToken ct = default) => IsReady
+        ? _outgoing.SendAsync(packet, ct)
+        : Task.FromResult(IsConnected ? SendStatus.Rejected : SendStatus.Cancelled);
+
+    public async Task SendAsync(Packet packet, CancellationToken ct = default) =>
+        RequireTransmitted(await SendResultAsync(packet, ct).ConfigureAwait(false));
+
+    public Task SendAuthenticatedAsync(Packet packet, CancellationToken ct = default)
     {
         if (!IsAuthenticated) throw new IOException("Authenticated session ended");
-        return SendAsync(packet, Closed);
+        return SendAsync(packet, ct);
     }
 
-    private async Task SendFrameAsync(Packet packet, CancellationToken ct, bool closeOnCancellation = true)
+    private static void RequireTransmitted(SendStatus status)
     {
-        var cipher = _sendCipher ?? throw new InvalidOperationException("Session cipher unavailable");
-        byte[] cipherFrame = cipher.Encrypt(Encoding.UTF8.GetBytes(packet.ToJson()));
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        if (status == SendStatus.Cancelled) throw new OperationCanceledException("Packet send cancelled");
+        if (status != SendStatus.Transmitted) throw new IOException($"Packet send {status}");
+    }
+
+    private Task WritePacketAsync(Packet packet, CancellationToken ct) =>
+        FrameCodec.WriteFrameAsync(_stream, _sendCipher!.Encrypt(Encoding.UTF8.GetBytes(packet.ToJson())), ct);
+
+    private async Task WriteLoopAsync(CancellationToken ct)
+    {
         try
         {
-            await FrameCodec.WriteFrameAsync(_stream, cipherFrame, ct).ConfigureAwait(false);
-            _log.Verbose("Sent {Type} to {Peer}", packet.Type, Peer);
+            while (await _outgoing.TakeAsync(ct).ConfigureAwait(false) is { } entry)
+            {
+                try
+                {
+                    entry.Starting?.Invoke();
+                    await FrameCodec.WriteFrameAsync(_stream, _sendCipher!.Encrypt(entry.Data), ct).ConfigureAwait(false);
+                    _outgoing.Complete(entry, SendStatus.Transmitted);
+                }
+                catch (Exception ex)
+                {
+                    _outgoing.Complete(entry, ct.IsCancellationRequested || State == ConnectionState.Disconnected
+                        ? SendStatus.Cancelled : SendStatus.Failed);
+                    if (IsConnected) _log.Warning("Session {DeviceId} write failed ({ErrorType})", Peer?.DeviceId, ex.GetType().Name);
+                    Close("write-failed");
+                    return;
+                }
+            }
         }
-        catch (OperationCanceledException)
-        {
-            // A cancelled frame may have written only a prefix. Never reuse that stream.
-            if (closeOnCancellation) Close("write-cancelled");
-            throw;
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     internal bool BeginDisconnect(string reason)
@@ -478,7 +548,8 @@ public sealed class PeerConnection : IAsyncDisposable
         try
         {
             using var farewell = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-            await SendFrameAsync(packet, farewell.Token).ConfigureAwait(false);
+            RequireTransmitted(await _outgoing.Submit(packet, waitForSpace: false, farewell: true)
+                .Completion.WaitAsync(farewell.Token).ConfigureAwait(false));
         }
         catch (Exception ex) { _log.Debug("Farewell failed ({ErrorType})", ex.GetType().Name); }
         finally { Close("farewell"); }
@@ -497,6 +568,9 @@ public sealed class PeerConnection : IAsyncDisposable
             _client.Dispose();
             Transition(ConnectionState.Disconnected);
         }
+        _outgoing.Close();
+        _incoming.Writer.TryComplete();
+        while (_incoming.Reader.TryRead(out var pending)) Interlocked.Add(ref _incomingBytes, -pending.Bytes);
         _closed.Cancel();
         RevokeVideo();
     }

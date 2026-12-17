@@ -14,15 +14,18 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.net.Socket
 import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicInteger
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -52,15 +55,16 @@ class PeerConnection(
     @Volatile var roundTripMs: Long? = null
         private set
 
-    private class PendingHeartbeat(val probe: HeartbeatProbe) {
+    private class PendingHeartbeat {
+        @Volatile var probe: HeartbeatProbe? = null
         val reply = CompletableDeferred<Long>()
     }
-    private val writeLock = Mutex()
-    // All outgoing packets funnel through one FIFO queue drained by a single writer, so the
-    // bytes hit the socket in the exact order send() was called. Without this, launching a
-    // coroutine per packet let them race — a file's FILE_COMPLETE could overtake its chunks,
-    // and the receiver would finalise an empty/truncated file.
-    private val sendQueue = Channel<Packet>(Channel.UNLIMITED)
+    private val outgoing = OutgoingPackets()
+    val sendQueueMetrics: SendQueueMetrics get() = outgoing.metrics()
+    private data class Incoming(val packet: Packet, val bytes: Int)
+    private val incomingBytes = AtomicInteger()
+    private val incoming = Channel<Incoming>(32, onUndeliveredElement = { incomingBytes.addAndGet(-it.bytes) })
+    internal val featureWork = Semaphore(8)
     private val input = socket.getInputStream()
     private val output = socket.getOutputStream()
 
@@ -84,7 +88,8 @@ class PeerConnection(
     val isEncrypted get() = isConnected && sendCipher != null
     internal val isReady get() = ready && isEncrypted
     internal val hasPinnedIdentity get() = peer?.let { store.getPaired(it.deviceId)?.publicKey == peerPublicKey } == true
-    val isAuthenticated get() = isReady && hasPinnedIdentity
+    val isAuthenticated get() = state == ConnectionState.AUTHENTICATED && isReady && hasPinnedIdentity
+    @Volatile internal var pairingAcknowledgment: Job? = null
     internal var remoteManualConnect = false
         private set
     internal var duplicate = false
@@ -109,6 +114,7 @@ class PeerConnection(
         }
         var writer: Job? = null
         var monitor: Job? = null
+        var dispatcher: Job? = null
         try {
             try {
                 handshake()
@@ -129,8 +135,11 @@ class PeerConnection(
             if (!isReady) return@coroutineScope
 
             writer = launch { writeLoop() }
+            dispatcher = launch { dispatchLoop() }
             monitor = launch(Dispatchers.Default) { heartbeatLoop() }
             readLoop()
+            incoming.close()
+            dispatcher.join()
             close("remote-eof")
         } catch (e: CancellationException) {
             throw e
@@ -141,8 +150,12 @@ class PeerConnection(
             close("session-ended")
             workers = null
             handshakeFinished.complete(Unit)
-            writer?.cancel()
             monitor?.cancel()
+            withContext(NonCancellable) {
+                writer?.join()
+                dispatcher?.join()
+                monitor?.join()
+            }
             onDisconnected?.invoke()
         }
     }
@@ -162,7 +175,8 @@ class PeerConnection(
         }
         val localIdentity = identity.toJson().toByteArray()
         FrameCodec.writeFrame(output, localIdentity)
-        val frame = FrameCodec.readFrame(input) ?: throw IllegalStateException("Peer closed during handshake")
+        val frame = FrameCodec.readFrame(input, PacketScheduling.HANDSHAKE_FRAME_LIMIT, 1)
+            ?: throw IllegalStateException("Peer closed during handshake")
         val packet = Packet.fromJson(frame.toString(Charsets.UTF_8))
         if (packet.type != PacketType.IDENTITY) throw HandshakeException("Expected an identity packet")
         if (packet.body.opt("protocol") != Ports.PROTOCOL_VERSION) {
@@ -207,7 +221,8 @@ class PeerConnection(
         }
 
         FrameCodec.writeFrame(output, send.encrypt(keyConfirmation))
-        val proof = FrameCodec.readFrame(input)
+        val proofSize = keyConfirmation.size + SessionCipher.OVERHEAD
+        val proof = FrameCodec.readFrame(input, proofSize, proofSize)
         try {
             if (proof?.size != keyConfirmation.size + SessionCipher.OVERHEAD ||
                 !receive.decrypt(proof).contentEquals(keyConfirmation)) {
@@ -262,7 +277,8 @@ class PeerConnection(
     }
 
     private fun readSelection(): Packet? {
-        val frame = FrameCodec.readFrame(input) ?: return null
+        val frame = FrameCodec.readFrame(input, PacketScheduling.HANDSHAKE_FRAME_LIMIT, SessionCipher.OVERHEAD + 1)
+            ?: return null
         val decision = Packet.fromJson(checkNotNull(receiveCipher).decrypt(frame).toString(Charsets.UTF_8))
         if (decision.type != ConnectionPolicy.SELECTION_PACKET) throw HandshakeException("Expected encrypted session selection")
         return decision
@@ -273,11 +289,11 @@ class PeerConnection(
     internal fun markReady() = synchronized(stateLock) {
         if (!isEncrypted) return
         ready = true
-        if (isAuthenticated) markAuthenticated()
+        if (hasPinnedIdentity) markAuthenticated()
     }
 
     internal fun markAuthenticated() = synchronized(stateLock) {
-        if (!isAuthenticated) return
+        if (!isReady || !hasPinnedIdentity) return
         wasAuthenticated = true
         transition(ConnectionState.AUTHENTICATED)
     }
@@ -290,15 +306,21 @@ class PeerConnection(
 
     private fun readLoop() {
         while (true) {
-            val frame = FrameCodec.readFrame(input) ?: break
+            val authenticated = state == ConnectionState.AUTHENTICATED
+            val limit = if (authenticated) FrameCodec.MAX_FRAME_SIZE else PacketScheduling.MAX_OUTGOING_FRAME
+            val frame = FrameCodec.readFrame(input, limit, SessionCipher.OVERHEAD + 1) ?: break
             val packet = try {
                 Packet.fromJson(String(receiveCipher!!.decrypt(frame)))
-            } catch (e: Exception) {
-                log.e(e, "Failed to decrypt/parse frame")
-                continue
+            } catch (_: Exception) {
+                close("invalid-packet")
+                return
             }
             if (packet.type == PacketType.PING) {
-                send(Packet.create(PacketType.PONG) { put("replyTo", packet.id) })
+                val reply = enqueue(Packet.create(PacketType.PONG) { put("replyTo", packet.id) }, waitForSpace = false)
+                if (reply.admission != SendStatus.ACCEPTED) {
+                    close("heartbeat-reply-overload")
+                    return
+                }
                 continue
             }
             if (packet.type == PacketType.PONG) {
@@ -308,7 +330,29 @@ class PeerConnection(
                     ?.let { pending.reply.complete(it) }
                 continue
             }
-            onPacket?.invoke(packet)
+            val dispatchLimit = if (authenticated) FrameCodec.MAX_FRAME_SIZE else 2 * PacketScheduling.MAX_OUTGOING_FRAME
+            if (incomingBytes.addAndGet(frame.size) <= dispatchLimit &&
+                incoming.trySend(Incoming(packet, frame.size)).isSuccess) continue
+            incomingBytes.addAndGet(-frame.size)
+            close("packet-dispatch-overload")
+            return
+        }
+    }
+
+    private suspend fun dispatchLoop() {
+        try {
+            for ((packet, bytes) in incoming) {
+                try {
+                    if (isReady) onPacket?.invoke(packet)
+                    pairingAcknowledgment?.join()
+                }
+                finally { incomingBytes.addAndGet(-bytes) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w("Packet dispatch failed (deviceId=${peer?.deviceId}, errorType=${e.javaClass.simpleName})")
+            close("packet-dispatch-failed")
         }
     }
 
@@ -321,14 +365,24 @@ class PeerConnection(
                 return
             }
             val ping = Packet.create(PacketType.PING)
-            val pending = PendingHeartbeat(HeartbeatProbe(ping.id, SystemClock.elapsedRealtime(), !supportsSelection))
+            val pending = PendingHeartbeat()
             heartbeat = pending
             try {
-                if (!send(ping)) return
-                val ms = withTimeoutOrNull(ConnectionPolicy.HEARTBEAT_TIMEOUT_MS) { pending.reply.await() }
+                val sent = enqueue(ping, waitForSpace = false) {
+                    pending.probe = HeartbeatProbe(ping.id, SystemClock.elapsedRealtime(), !supportsSelection)
+                }
+                val ms = withTimeoutOrNull(ConnectionPolicy.HEARTBEAT_TIMEOUT_MS) {
+                    if (sent.await() != SendStatus.TRANSMITTED) {
+                        close("heartbeat-write-failed")
+                        return@withTimeoutOrNull null
+                    }
+                    pending.reply.await()
+                }
                 if (ms == null) {
-                    log.w("Heartbeat timed out (deviceId=${peer?.deviceId})")
-                    close("heartbeat-timeout")
+                    if (isConnected) {
+                        log.w("Heartbeat timed out (deviceId=${peer?.deviceId})")
+                        close("heartbeat-timeout")
+                    }
                     return
                 }
                 roundTripMs = ms
@@ -339,10 +393,19 @@ class PeerConnection(
         }
     }
 
-    fun send(packet: Packet): Boolean = isEncrypted && sendQueue.trySend(packet).isSuccess
+    fun enqueue(packet: Packet, waitForSpace: Boolean = true): PacketSend = enqueue(packet, waitForSpace, null)
 
-    internal fun sendAuthenticated(packet: Packet) {
-        if (!isAuthenticated || !send(packet)) throw java.io.IOException("Authenticated session ended")
+    private fun enqueue(packet: Packet, waitForSpace: Boolean, starting: (() -> Unit)?): PacketSend =
+        if (isReady) outgoing.submit(packet, waitForSpace, starting = starting)
+        else PacketSend.ended(if (isConnected) SendStatus.REJECTED else SendStatus.CANCELLED)
+
+    suspend fun send(packet: Packet): SendStatus = if (isReady) outgoing.send(packet)
+        else if (isConnected) SendStatus.REJECTED else SendStatus.CANCELLED
+
+    internal suspend fun sendAuthenticated(packet: Packet) {
+        if (!isAuthenticated) throw IOException("Authenticated session ended")
+        val result = send(packet)
+        if (result != SendStatus.TRANSMITTED) throw IOException("Packet send $result")
     }
 
     private fun writeFrame(packet: Packet) {
@@ -350,19 +413,19 @@ class PeerConnection(
         FrameCodec.writeFrame(output, cipher.encrypt(packet.toJson().toByteArray()))
     }
 
-    /** Retain the existing FIFO packet writer. Socket errors terminate the entire session. */
     private suspend fun writeLoop() {
-        try {
-            for (packet in sendQueue) {
-                writeLock.withLock {
-                    if (isConnected) writeFrame(packet)
-                }
+        while (true) {
+            val entry = outgoing.take() ?: return
+            try {
+                entry.starting?.invoke()
+                FrameCodec.writeFrame(output, checkNotNull(sendCipher).encrypt(entry.data))
+                outgoing.complete(entry, SendStatus.TRANSMITTED)
+            } catch (e: Exception) {
+                outgoing.complete(entry, if (state == ConnectionState.DISCONNECTED) SendStatus.CANCELLED else SendStatus.FAILED)
+                if (isConnected) log.w("Session write failed (deviceId=${peer?.deviceId}, errorType=${e.javaClass.simpleName})")
+                close("write-failed")
+                return
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (isConnected) log.w("Session write failed (deviceId=${peer?.deviceId}, errorType=${e.javaClass.simpleName})")
-            close("write-failed")
         }
     }
 
@@ -370,18 +433,13 @@ class PeerConnection(
     fun closeWith(packet: Packet, reason: String = "pairing-ended") {
         if (!beginDisconnect(reason)) return
         val scope = workers ?: return close(reason)
-        val deadline = scope.launch(Dispatchers.Default) {
-            delay(1_000)
-            close(reason)
-        }
-        scope.launch {
+        val sent = outgoing.submit(packet, waitForSpace = false, farewell = true)
+        scope.launch(Dispatchers.Default) {
             try {
-                writeLock.withLock { writeFrame(packet) }
-            } catch (e: Exception) {
-                log.d("Farewell failed (errorType=${e.javaClass.simpleName})")
+                val result = withTimeoutOrNull(1_000) { sent.await() }
+                if (result != SendStatus.TRANSMITTED) log.d("Farewell send ended (result=$result)")
             } finally {
                 close(reason)
-                deadline.cancel()
             }
         }
     }
@@ -406,7 +464,8 @@ class PeerConnection(
             runCatching { socket.close() }
             transition(ConnectionState.DISCONNECTED)
         }
-        sendQueue.cancel()
+        outgoing.close()
+        incoming.cancel()
         closedSignal.complete(Unit)
         revokeVideo()
     }

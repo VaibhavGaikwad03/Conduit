@@ -73,7 +73,7 @@ public sealed class SessionCipher
 {
     private const int NonceSize = 12;
     private const int TagSize = 16;
-    internal const int Overhead = NonceSize + TagSize;
+    public const int Overhead = NonceSize + TagSize;
     private readonly byte[] _key;
 
     public SessionCipher(byte[] key)

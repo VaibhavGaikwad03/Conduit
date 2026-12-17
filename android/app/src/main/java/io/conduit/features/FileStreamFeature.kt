@@ -18,6 +18,7 @@ import io.conduit.runtime.ConduitRuntime
 import io.conduit.runtime.TransferUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withTimeoutOrNull
@@ -106,8 +107,8 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
     // ---- Sending --------------------------------------------------------------
 
     /** Announces the file, then streams its bytes raw + encrypted to the peer's stream port. */
-    internal fun sendFile(session: PeerConnection, uri: Uri, name: String, size: Long) {
-        scope.launch {
+    internal fun sendFile(session: PeerConnection, uri: Uri, name: String, size: Long): Job {
+        return scope.launch {
             val key = session.fileStreamKey
             val ip = session.remoteAddress
             if (key == null || ip == null) {
@@ -200,10 +201,10 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
                 sock.soTimeout = 5_000
                 sock.receiveBufferSize = 1 shl 20
                 val input = BufferedInputStream(sock.getInputStream())
-                val magic = FrameCodec.readFrame(input)
+                val magic = FrameCodec.readFrame(input, MAGIC.size, MAGIC.size)
                 if (magic == null || !magic.contentEquals(MAGIC)) return
-                val senderId = String(FrameCodec.readFrame(input) ?: return)
-                val transferId = String(FrameCodec.readFrame(input) ?: return)
+                val senderId = String(FrameCodec.readFrame(input, 1024, 1) ?: return)
+                val transferId = String(FrameCodec.readFrame(input, 1024, 1) ?: return)
 
                 val session = node.authenticatedSessionFor(senderId) ?: return
                 val key = session.fileStreamKey ?: return
@@ -239,7 +240,7 @@ class FileStreamFeature(private val context: Context, private val node: ConduitN
                 var received = 0L
                 var lastPct = -1
                 while (true) {
-                    val frame = FrameCodec.readFrame(input) ?: break // socket closed
+                    val frame = FrameCodec.readFrame(input, BLOCK + SessionCipher.OVERHEAD) ?: break // socket closed
                     if (frame.isEmpty()) break                        // end marker
                     val plain = cipher.decrypt(frame)
                     sink.write(plain)

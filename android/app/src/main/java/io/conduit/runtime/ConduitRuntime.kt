@@ -5,6 +5,7 @@ import io.conduit.model.ConnectionState
 import io.conduit.model.DeviceInfo
 import io.conduit.network.ConduitNode
 import io.conduit.network.PairingPrompt
+import io.conduit.network.SendStatus
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,21 @@ object ConduitRuntime {
     /** Ids of currently-connected peers — an observable source the UI can react to. */
     val connectedIds = MutableStateFlow<Set<String>>(emptySet())
     val lastEvent = MutableStateFlow("")
+
+    internal fun send(deviceId: String, packet: Packet, success: String? = null, onFailure: () -> Unit = {}) {
+        fun report(result: SendStatus) {
+            when (result) {
+                SendStatus.TRANSMITTED -> if (success != null) lastEvent.value = success
+                SendStatus.COALESCED -> Unit
+                else -> {
+                    onFailure()
+                    lastEvent.value = if (result == SendStatus.REJECTED && node?.isConnected(deviceId) == true)
+                        "Send queue is full or the message is too large" else "Couldn't send to the device"
+                }
+            }
+        }
+        node?.sendTo(deviceId, packet)?.onComplete(::report) ?: report(SendStatus.REJECTED)
+    }
 
     /** A pending numeric comparison awaiting the user's confirm or reject. */
     val pendingPairing = MutableStateFlow<PairingPrompt?>(null)
@@ -68,6 +84,10 @@ object ConduitRuntime {
         searchPending.value = true
     }
 
+    fun searchSendFailed(requestId: String) {
+        if (requestId == activeSearchId) searchPending.value = false
+    }
+
     /** Stops the current search: tells the peer to abort its walk, then clears local state. */
     fun cancelSearch() {
         val id = activeSearchId
@@ -75,7 +95,7 @@ object ConduitRuntime {
         activeSearchId = null
         activeSearchDeviceId = null
         if (id != null && deviceId != null) {
-            node?.sendTo(deviceId, Packet.create(PacketType.FILE_SEARCH_CANCEL) { put("requestId", id) })
+            send(deviceId, Packet.create(PacketType.FILE_SEARCH_CANCEL) { put("requestId", id) })
         }
         searchResults.value = emptyList()
         searchTruncated.value = false

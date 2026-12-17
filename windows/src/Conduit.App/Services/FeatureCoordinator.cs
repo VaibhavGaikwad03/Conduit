@@ -27,6 +27,8 @@ public sealed class FeatureCoordinator
     private readonly NotificationService _notifications;
     private readonly InputService _input = new();
     private readonly DesktopShareService _desktop = new();
+    private readonly Dictionary<(CancellationToken Session, string Button), CancellationTokenRegistration> _heldButtons = new();
+    private readonly Dictionary<PeerConnection, int> _featureWork = new();
 
     // Files at least this big take the fast raw-stream path; smaller ones stay on the simple chunked path.
     private const long StreamThreshold = 1 * 1024 * 1024;
@@ -103,7 +105,7 @@ public sealed class FeatureCoordinator
                     break;
 
                 case PacketType.PcInput:
-                    HandlePcInput(packet);
+                    HandlePcInput(packet, e.Session.Closed);
                     break;
 
                 case PacketType.DesktopStart:
@@ -149,13 +151,13 @@ public sealed class FeatureCoordinator
                 case PacketType.FileRequest:
                 {
                     var path = _search.Resolve(packet.GetString("id") ?? "");
-                    if (path is not null) _ = SendFileAsync(e.Session, path);
+                    if (path is not null) _ = RunFeature(e.Session, () => SendFileAsync(e.Session, path));
                     else _log.Warning("file-request for unknown id ignored");
                     break;
                 }
 
                 case PacketType.DirList:
-                    _ = Task.Run(() => HandleDirListAsync(e.Session, packet));
+                    _ = RunFeature(e.Session, () => HandleDirListAsync(e.Session, packet));
                     break;
 
                 case PacketType.DirListResult:
@@ -221,21 +223,21 @@ public sealed class FeatureCoordinator
         return _files.SendFileAsync(session, path);
     }
 
-    public Task SendClipboardAsync(string deviceId, string text) =>
+    public Task<bool> SendClipboardAsync(string deviceId, string text) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.Clipboard, b =>
         {
             b["content"] = text;
             b["contentType"] = "text";
         }));
 
-    public Task SendMediaCommandAsync(string deviceId, string command) =>
+    public Task<bool> SendMediaCommandAsync(string deviceId, string command) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.MediaCommand, b => b["command"] = command));
 
-    public Task SendRemoteCommandAsync(string deviceId, string command) =>
+    public Task<bool> SendRemoteCommandAsync(string deviceId, string command) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.RemoteCommand, b => b["command"] = command));
 
     // The phone's touchpad/keyboard drives the PC mouse and typing via one "pc-input" packet.
-    private void HandlePcInput(Packet packet)
+    private void HandlePcInput(Packet packet, CancellationToken session)
     {
         switch (packet.GetString("action"))
         {
@@ -248,10 +250,37 @@ public sealed class FeatureCoordinator
             case "combo":   _input.KeyCombo(packet.GetString("mods") ?? "", packet.GetString("key") ?? ""); break;
             // Absolute (direct-touch) actions used while the phone views the PC desktop.
             case "moveabs": _input.MoveAbsolute(packet.GetDouble("x"), packet.GetDouble("y")); break;
-            case "down":    _input.MouseDown(packet.GetString("button") ?? "left"); break;
-            case "up":      _input.MouseUp(packet.GetString("button") ?? "left"); break;
+            case "down":    HoldMouse(session, packet.GetString("button")); break;
+            case "up":      ReleaseMouse(session, MouseButton(packet.GetString("button"))); break;
             case "tap":     _input.Tap(packet.GetDouble("x"), packet.GetDouble("y"),
                                        packet.GetString("button") ?? "left"); break;
+        }
+    }
+
+    private static string MouseButton(string? button) => button is "right" or "middle" ? button : "left";
+
+    private void HoldMouse(CancellationToken session, string? name)
+    {
+        string button = MouseButton(name);
+        var key = (session, button);
+        lock (_heldButtons)
+        {
+            if (session.IsCancellationRequested || _heldButtons.ContainsKey(key)) return;
+            var registration = session.Register(() => ReleaseMouse(session, button));
+            if (session.IsCancellationRequested) { registration.Unregister(); return; }
+            bool alreadyHeld = _heldButtons.Keys.Any(held => held.Button == button);
+            _heldButtons.Add(key, registration);
+            if (!alreadyHeld) _input.MouseDown(button);
+        }
+    }
+
+    private void ReleaseMouse(CancellationToken session, string button)
+    {
+        lock (_heldButtons)
+        {
+            if (!_heldButtons.Remove((session, button), out var registration)) return;
+            registration.Unregister();
+            if (!_heldButtons.Keys.Any(held => held.Button == button)) _input.MouseUp(button);
         }
     }
 
@@ -281,14 +310,14 @@ public sealed class FeatureCoordinator
         _node.SendVideoAsync(request, Packet.Create(PacketType.ScreenStop));
 
     /// <summary>Remote-control the phone while mirroring: tap at a normalized (0..1) point.</summary>
-    public Task SendInputTapAsync(string deviceId, double x, double y) =>
+    public Task<bool> SendInputTapAsync(string deviceId, double x, double y) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.Input, b =>
         {
             b["action"] = "tap"; b["x"] = x; b["y"] = y;
         }));
 
     /// <summary>Swipe/drag from one normalized point to another over durationMs.</summary>
-    public Task SendInputSwipeAsync(string deviceId, double x1, double y1, double x2, double y2, int durationMs) =>
+    public Task<bool> SendInputSwipeAsync(string deviceId, double x1, double y1, double x2, double y2, int durationMs) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.Input, b =>
         {
             b["action"] = "swipe";
@@ -296,20 +325,20 @@ public sealed class FeatureCoordinator
         }));
 
     /// <summary>Press a phone key: back / home / recents / enter / backspace.</summary>
-    public Task SendInputKeyAsync(string deviceId, string key) =>
+    public Task<bool> SendInputKeyAsync(string deviceId, string key) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.Input, b =>
         {
             b["action"] = "key"; b["key"] = key;
         }));
 
     /// <summary>Type text into the phone's focused field.</summary>
-    public Task SendInputTextAsync(string deviceId, string text) =>
+    public Task<bool> SendInputTextAsync(string deviceId, string text) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.Input, b =>
         {
             b["action"] = "text"; b["text"] = text;
         }));
 
-    public Task SendSmsAsync(string deviceId, string address, string body) =>
+    public Task<bool> SendSmsAsync(string deviceId, string address, string body) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.SmsSend, b =>
         {
             b["address"] = address;
@@ -317,7 +346,7 @@ public sealed class FeatureCoordinator
         }));
 
     /// <summary>Asks the peer to search its files; results arrive via <see cref="SearchResults"/>.</summary>
-    public Task SendFileSearchAsync(string deviceId, string query, string requestId) =>
+    public Task<bool> SendFileSearchAsync(string deviceId, string query, string requestId) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.FileSearch, b =>
         {
             b["requestId"] = requestId;
@@ -325,15 +354,15 @@ public sealed class FeatureCoordinator
         }));
 
     /// <summary>Tells the peer to stop the search with this id (aborts its in-flight walk).</summary>
-    public Task SendFileSearchCancelAsync(string deviceId, string requestId) =>
+    public Task<bool> SendFileSearchCancelAsync(string deviceId, string requestId) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.FileSearchCancel, b => b["requestId"] = requestId));
 
     /// <summary>Asks the peer to send a file it returned in a search result.</summary>
-    public Task SendFileRequestAsync(string deviceId, string id) =>
+    public Task<bool> SendFileRequestAsync(string deviceId, string id) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.FileRequest, b => b["id"] = id));
 
     /// <summary>Asks the peer to list a directory; an empty token lists its roots.</summary>
-    public Task SendDirListAsync(string deviceId, string requestId, string token) =>
+    public Task<bool> SendDirListAsync(string deviceId, string requestId, string token) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.DirList, b =>
         {
             b["requestId"] = requestId;
@@ -341,7 +370,7 @@ public sealed class FeatureCoordinator
         }));
 
     /// <summary>Asks the peer to open a URL in its browser.</summary>
-    public Task SendOpenLinkAsync(string deviceId, string url) =>
+    public Task<bool> SendOpenLinkAsync(string deviceId, string url) =>
         _node.SendToAsync(deviceId, Packet.Create(PacketType.OpenLink, b => b["url"] = url));
 
     /// <summary>Opens a peer-supplied URL in the default browser (http/https only).</summary>
@@ -374,6 +403,39 @@ public sealed class FeatureCoordinator
 
     // ---- File-search packet handling ------------------------------------------
 
+    private bool RunFeature(PeerConnection session, Func<Task> work)
+    {
+        bool reserved;
+        lock (_featureWork)
+        {
+            int active = _featureWork.GetValueOrDefault(session);
+            reserved = active < 8;
+            if (reserved) _featureWork[session] = active + 1;
+        }
+        if (!reserved)
+        {
+            _log.Warning("Feature worker limit reached for {DeviceId}", session.Peer?.DeviceId);
+            _ = session.DisposeAsync();
+            return false;
+        }
+        _ = Task.Run(async () =>
+        {
+            try { await work().ConfigureAwait(false); }
+            catch (Exception ex) when (session.Closed.IsCancellationRequested) { _log.Debug("Feature ended ({Type})", ex.GetType().Name); }
+            catch (Exception ex) { _log.Warning(ex, "Feature failed"); }
+            finally
+            {
+                lock (_featureWork)
+                {
+                    int active = _featureWork[session];
+                    if (active == 1) _featureWork.Remove(session);
+                    else _featureWork[session] = active - 1;
+                }
+            }
+        });
+        return true;
+    }
+
     private void HandleFileSearch(PeerConnection session, Packet packet)
     {
         var requestId = packet.GetString("requestId") ?? "";
@@ -388,7 +450,7 @@ public sealed class FeatureCoordinator
             cts.Dispose();
             return;
         }
-        _ = Task.Run(async () =>
+        bool started = RunFeature(session, async () =>
         {
             try
             {
@@ -409,7 +471,7 @@ public sealed class FeatureCoordinator
                             ["mime"] = r.Mime,
                         });
                     b["results"] = arr;
-                }));
+                }), cts.Token);
             }
             catch (Exception) when (session.Closed.IsCancellationRequested) { }
             catch (Exception ex) { _log.Error(ex, "File search failed"); }
@@ -422,6 +484,11 @@ public sealed class FeatureCoordinator
                 }
             }
         });
+        if (!started)
+        {
+            _searchCancels.TryRemove(id, out _);
+            cts.Dispose();
+        }
     }
 
     /// <summary>Peer asked us to stop a search it started — abort the matching in-flight walk.</summary>

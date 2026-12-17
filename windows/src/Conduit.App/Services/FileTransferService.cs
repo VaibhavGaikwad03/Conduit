@@ -76,6 +76,7 @@ public sealed class FileTransferService
             Id = transferId, Name = info.Name, IsSending = true, Total = info.Length
         };
         Report(progress);
+        bool offered = false;
 
         try
         {
@@ -86,6 +87,7 @@ public sealed class FileTransferService
                 b["size"] = info.Length;
                 b["mime"] = "application/octet-stream";
             }));
+            offered = true;
 
             using var sha = SHA256.Create();
             await using var fs = File.OpenRead(path);
@@ -130,15 +132,18 @@ public sealed class FileTransferService
             progress.Failed = true;
             Report(progress);
             // Tell the receiver we failed (e.g. a locked/unreadable file) so it doesn't hang at 0%.
-            try
+            if (offered && session.IsAuthenticated)
             {
-                await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileComplete, b =>
+                try
                 {
-                    b["transferId"] = transferId;
-                    b["ok"] = false;
-                }));
+                    await session.SendAuthenticatedAsync(Packet.Create(PacketType.FileComplete, b =>
+                    {
+                        b["transferId"] = transferId;
+                        b["ok"] = false;
+                    }));
+                }
+                catch { await session.DisposeAsync(); }
             }
-            catch { /* peer may be gone; nothing more we can do */ }
         }
     }
 

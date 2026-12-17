@@ -400,7 +400,7 @@ class ConduitNode internal constructor(
                 if (attempt == null && current?.connection !== conn && !conn.isAuthenticated) {
                     conn.closeWith(reply)
                 } else {
-                    conn.send(reply)
+                    sendPairing(conn, reply)
                 }
                 false
             } else if (current?.connection === conn) {
@@ -450,19 +450,28 @@ class ConduitNode internal constructor(
                 if (update.reply != null) conn.closeWith(update.reply) else conn.close()
             }
             PairingOutcome.CONFIRMED -> {
-                if (attempt.transaction.hasExpired(SystemClock.elapsedRealtime()) || !trustPeer(conn, peer)) {
+                if (attempt.transaction.hasExpired(SystemClock.elapsedRealtime()) || !savePeerPin(conn, peer)) {
                     endPairing(attempt)
                     conn.closeWith(checkNotNull(attempt.transaction.cancel().reply))
                     return false
                 }
-                update.reply?.let(conn::send)
                 endPairing(attempt)
-                return true
+                val reply = update.reply ?: return markPaired(conn, peer)
+                val sent = sendPairing(conn, reply)
+                conn.pairingAcknowledgment = scope.launch {
+                    if (sent.await() == SendStatus.TRANSMITTED) synchronized(pairingLock) {
+                        if (markPaired(conn, peer)) notifyPaired(conn, peer)
+                    }
+                }
             }
             PairingOutcome.PENDING -> {
-                update.reply?.let(conn::send)
+                val sent = update.reply?.let { reply -> sendPairing(conn, reply) }
                 update.code?.let { code ->
-                    scope.launch { if (!attempt.closed.isCompleted) showPairingPrompt(attempt, peer, code) }
+                    scope.launch {
+                        if ((sent == null || sent.await() == SendStatus.TRANSMITTED) && !attempt.closed.isCompleted) {
+                            showPairingPrompt(attempt, peer, code)
+                        }
+                    }
                 }
             }
         }
@@ -488,6 +497,14 @@ class ConduitNode internal constructor(
         attempt.closed.complete(Unit)
     }
 
+    private fun sendPairing(conn: PeerConnection, packet: Packet): PacketSend {
+        val sent = conn.enqueue(packet)
+        if (sent.admission == SendStatus.ACCEPTED) scope.launch {
+            if (sent.await() != SendStatus.TRANSMITTED) conn.close("pairing-write-failed")
+        } else conn.close("pairing-write-rejected")
+        return sent
+    }
+
     private fun invalidatePairing(conn: PeerConnection) {
         synchronized(pairingLock) {
             pairing?.takeIf { it.connection === conn }?.let(::endPairing)
@@ -497,15 +514,21 @@ class ConduitNode internal constructor(
     private fun isCurrentSession(conn: PeerConnection, peer: DeviceInfo) =
         conn.isReady && peers[peer.deviceId] === conn
 
-    private fun trustPeer(conn: PeerConnection, peer: DeviceInfo): Boolean {
+    private fun savePeerPin(conn: PeerConnection, peer: DeviceInfo): Boolean {
         if (!isCurrentSession(conn, peer)) return false
         val key = conn.peerPublicKey ?: return false
         if (!store.tryAddPaired(PairedDevice(peer.deviceId, peer.name, peer.type, key))) {
             log.w("Rejected pairing because the stored identity key differs")
             return false
         }
-        peer.isPaired = true
+        return true
+    }
+
+    private fun markPaired(conn: PeerConnection, peer: DeviceInfo): Boolean {
+        if (!isCurrentSession(conn, peer)) return false
         conn.markAuthenticated()
+        if (!conn.isAuthenticated) return false
+        peer.isPaired = true
         known[peer.deviceId]?.isPaired = true
         sockets.entries.firstOrNull { it.value === conn }?.let { pending.remove(it.key) }
         cancelRetryLocked(peer.deviceId)
@@ -546,14 +569,15 @@ class ConduitNode internal constructor(
     suspend fun startPairing(device: DeviceInfo) {
         if (!peers.containsKey(device.deviceId)) connectWhenReady(device).await()
         val conn = peers[device.deviceId] ?: throw IllegalStateException("Not connected to device")
-        synchronized(pairingLock) {
+        val sent = synchronized(pairingLock) {
             val request = Packet.create(PacketType.PAIR_REQUEST)
             request.body.put("requestId", request.id)
             check(isCurrentSession(conn, device) && beginPairing(conn, request.id, initiator = true) != null) {
                 "Pairing is unavailable right now. If an attempt is active, finish it before retrying."
             }
-            conn.send(request)
+            sendPairing(conn, request)
         }
+        check(sent.await() == SendStatus.TRANSMITTED) { "Pairing request could not be transmitted" }
     }
 
 
@@ -573,11 +597,11 @@ class ConduitNode internal constructor(
     internal fun createVideoRequest(deviceId: String, kind: VideoKind): VideoRequest? =
         peers[deviceId]?.video?.create(kind)
 
-    internal fun sendVideo(request: VideoRequest, packet: Packet): Boolean {
-        val conn = peers[request.session.deviceId] ?: return false
-        if (conn.video !== request.session) return false
+    internal fun sendVideo(request: VideoRequest, packet: Packet): PacketSend {
+        val conn = peers[request.session.deviceId] ?: return PacketSend.ended(SendStatus.REJECTED)
+        if (conn.video !== request.session) return PacketSend.ended(SendStatus.CANCELLED)
         packet.body.put("streamId", request.streamId)
-        return conn.send(packet)
+        return conn.enqueue(packet)
     }
 
     private fun holdLocked(id: String, keep: PeerConnection?) {
@@ -622,17 +646,24 @@ class ConduitNode internal constructor(
         }
     }
 
-    fun sendTo(deviceId: String, packet: Packet): Boolean {
-        val conn = peers[deviceId]
-        if (conn != null) {
-            if (packet.type != PacketType.PING && packet.type != PacketType.PONG && !conn.isAuthenticated) return false
-            return conn.send(packet)
+    fun sendTo(deviceId: String, packet: Packet): PacketSend {
+        val conn = peers[deviceId] ?: return PacketSend.ended(SendStatus.REJECTED)
+        if (packet.type != PacketType.PING && packet.type != PacketType.PONG && !conn.isAuthenticated) {
+            return PacketSend.ended(SendStatus.REJECTED)
         }
-        log.d("No active connection to $deviceId; dropping ${packet.type}")
-        return false
+        val snapshot = when (packet.type) {
+            PacketType.BATTERY, PacketType.DEVICE_STATUS, PacketType.MEDIA_STATE -> true
+            else -> false
+        }
+        val sent = conn.enqueue(packet, waitForSpace = !snapshot)
+        // If even the bounded reliable intake can't accept a release, end this input session.
+        if (sent.admission == SendStatus.REJECTED && packet.type == PacketType.PC_INPUT && packet.getString("action") == "up") {
+            conn.close("input-release-overload")
+        }
+        return sent
     }
 
-    fun broadcast(packet: Packet) = peers.keys.forEach { sendTo(it, packet) }
+    fun broadcast(packet: Packet): List<PacketSend> = peers.keys.map { sendTo(it, packet) }
 
     fun stop(): Job = synchronized(pairingLock) {
         val job = scope.coroutineContext.job

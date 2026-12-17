@@ -5,10 +5,11 @@ using Conduit.Core.Networking;
 using Conduit.Core.Protocol;
 using Conduit.Core.Storage;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Conduit.Core.Tests;
 
-public sealed class ConnectionLifecycleTests : IDisposable
+public sealed class ConnectionLifecycleTests(ITestOutputHelper output) : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "ConduitLifecycle-" + Guid.NewGuid());
 
@@ -65,10 +66,17 @@ public sealed class ConnectionLifecycleTests : IDisposable
         var bPrompt = new TaskCompletionSource<PairingRequestEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
         var aOnline = Signal();
         var bOnline = Signal();
+        var firstFeature = Signal();
+        Task<bool>? initialSend = null;
         a.PairingRequested += (_, prompt) => aPrompt.TrySetResult(prompt);
         b.PairingRequested += (_, prompt) => bPrompt.TrySetResult(prompt);
         a.PeerConnected += (_, _) => aOnline.TrySetResult();
-        b.PeerConnected += (_, _) => bOnline.TrySetResult();
+        a.PacketReceived += (_, message) => { if (message.Packet.Type == PacketType.Clipboard) firstFeature.TrySetResult(); };
+        b.PeerConnected += (_, _) =>
+        {
+            initialSend = b.SendToAsync(a.Self.DeviceId, Packet.Create(PacketType.Clipboard));
+            bOnline.TrySetResult();
+        };
         await a.StartPairingAsync(Address(b));
         var left = await aPrompt.Task.WaitAsync(deadline.Token);
         var right = await bPrompt.Task.WaitAsync(deadline.Token);
@@ -76,6 +84,8 @@ public sealed class ConnectionLifecycleTests : IDisposable
         left.Respond(true);
         right.Respond(true);
         await Task.WhenAll(aOnline.Task, bOnline.Task).WaitAsync(deadline.Token);
+        Assert.True(await initialSend!.WaitAsync(deadline.Token));
+        await firstFeature.Task.WaitAsync(deadline.Token);
         Assert.Equal(ConnectionState.Authenticated, Peer(a, b).State);
         Assert.Equal(ConnectionState.Authenticated, Peer(b, a).State);
         Assert.True(left.Closed.IsCancellationRequested && right.Closed.IsCancellationRequested);
@@ -184,6 +194,111 @@ public sealed class ConnectionLifecycleTests : IDisposable
     }
 
     [Fact]
+    public async Task HeartbeatsBypassBlockedFeatureDispatchWithoutReorderingFilePackets()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (first, second) = PinnedStores();
+        await using var a = Node(first);
+        await using var b = Node(second);
+        await a.StartAsync();
+        await b.StartAsync();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+        var receiverReady = Signal();
+        var blocked = Signal();
+        var completed = Signal();
+        var release = Signal();
+        var sequence = new List<int>();
+        b.PeerConnected += (_, _) => receiverReady.TrySetResult();
+        b.PacketReceived += (_, e) =>
+        {
+            if (e.Packet.Type == PacketType.FileOffer)
+            {
+                blocked.TrySetResult();
+                release.Task.GetAwaiter().GetResult();
+            }
+            if (e.Packet.Type == PacketType.FileChunk) sequence.Add(e.Packet.GetInt("seq"));
+            if (e.Packet.Type == PacketType.FileComplete) completed.TrySetResult();
+        };
+        try
+        {
+            await a.ConnectAsync(Address(b)).WaitAsync(deadline.Token);
+            await receiverReady.Task.WaitAsync(deadline.Token);
+            var sender = Assert.IsType<PeerConnection>(a.AuthenticatedSessionFor(b.Self.DeviceId));
+            var receiver = Assert.IsType<PeerConnection>(b.AuthenticatedSessionFor(a.Self.DeviceId));
+            await sender.SendAuthenticatedAsync(Packet.Create(PacketType.FileOffer), deadline.Token);
+            await blocked.Task.WaitAsync(deadline.Token);
+            var chunk = new string('x', 86 * 1024);
+            var sends = Enumerable.Range(0, 16).Select(seq => sender.Enqueue(Packet.Create(PacketType.FileChunk, body =>
+            {
+                body["seq"] = seq;
+                body["dataB64"] = chunk;
+            }))).ToList();
+            sends.Add(sender.Enqueue(Packet.Create(PacketType.FileComplete)));
+            var results = await Task.WhenAll(sends.Select(send => send.Completion)).WaitAsync(deadline.Token);
+            Assert.All(results, result => Assert.Equal(SendStatus.Transmitted, result));
+            while (sender.RoundTripLatency is null || receiver.RoundTripLatency is null)
+                await Task.Delay(20, deadline.Token);
+
+            Assert.False(completed.Task.IsCompleted);
+            Assert.True(sender.IsAuthenticated && receiver.IsAuthenticated);
+            var metrics = sender.SendQueue;
+            output.WriteLine($"Loopback with blocked feature dispatch: RTT {sender.RoundTripLatency?.TotalMilliseconds}/{receiver.RoundTripLatency?.TotalMilliseconds} ms, " +
+                $"peak {metrics.PeakDepth} packets/{metrics.PeakBytes} wire bytes, max queue wait {metrics.MaxWait.TotalMilliseconds:F2} ms.");
+            release.TrySetResult();
+            await completed.Task.WaitAsync(deadline.Token);
+            Assert.Equal(Enumerable.Range(0, 16), sequence);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task ABlockedTcpWriterReleasesQueuedSendsOnDisconnectAndNeverReplaysThem()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (first, second) = PinnedStores();
+        await using var a = Node(first);
+        await using var b = Node(second);
+        await a.StartAsync();
+        await b.StartAsync();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var receiverReady = Signal();
+        var receiverClosed = Signal();
+        b.PeerConnected += (_, _) => receiverReady.TrySetResult();
+        b.PeerDisconnected += (_, _) => receiverClosed.TrySetResult();
+        PeerConnection previous;
+        await using (var relay = new Relay(b.Self.TcpPort, Task.CompletedTask, receiveBuffer: 16 * 1024))
+        {
+            await a.ConnectAsync(Address(b, relay.Port)).WaitAsync(deadline.Token);
+            await receiverReady.Task.WaitAsync(deadline.Token);
+            previous = Assert.IsType<PeerConnection>(a.AuthenticatedSessionFor(b.Self.DeviceId));
+            relay.PauseInput();
+            var bulk = Packet.Create(PacketType.FileChunk, body => body["dataB64"] = new string('x', 600 * 1024));
+            var sends = Enumerable.Range(0, 48).Select(_ => previous.Enqueue(bulk)).ToList();
+            await relay.InputPaused.WaitAsync(deadline.Token);
+            Assert.Contains(sends, send => send.Admission == SendStatus.Rejected);
+            Assert.Contains(sends, send => !send.Completion.IsCompleted);
+            await a.DisconnectAsync(b.Self.DeviceId).WaitAsync(deadline.Token);
+            var outcomes = await Task.WhenAll(sends.Select(send => send.Completion)).WaitAsync(deadline.Token);
+            Assert.Contains(SendStatus.Cancelled, outcomes);
+            Assert.Equal(0, previous.SendQueue.Bytes);
+        }
+
+        await receiverClosed.Task.WaitAsync(deadline.Token);
+        var nextReady = Signal();
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        b.PeerConnected += (_, _) => nextReady.TrySetResult();
+        b.PacketReceived += (_, e) => received.TrySetResult(e.Packet.Type);
+        a.ObserveEndpoint(Address(b));
+        await a.ConnectAsync(Address(b)).WaitAsync(deadline.Token);
+        await nextReady.Task.WaitAsync(deadline.Token);
+        var current = Assert.IsType<PeerConnection>(a.AuthenticatedSessionFor(b.Self.DeviceId));
+        Assert.NotSame(previous, current);
+        Assert.Equal(0, current.SendQueue.Depth);
+        await current.SendAuthenticatedAsync(Packet.Create(PacketType.Clipboard), deadline.Token);
+        Assert.Equal(PacketType.Clipboard, await received.Task.WaitAsync(deadline.Token));
+    }
+
+    [Fact]
     public async Task HalfOpenSocketsAreLimitedAndShutdownDrainsThemBeforeRebinding()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -270,31 +385,37 @@ public sealed class ConnectionLifecycleTests : IDisposable
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();
         private readonly TaskCompletionSource _accepted = Signal();
+        private readonly TaskCompletionSource _inputPaused = Signal();
         private volatile bool _blackhole;
+        private volatile bool _pauseInput;
         internal int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
         internal Task Accepted => _accepted.Task;
+        internal Task InputPaused => _inputPaused.Task;
         internal Task Ended { get; }
 
-        internal Relay(int destination, Task release)
+        internal Relay(int destination, Task release, int? receiveBuffer = null)
         {
+            if (receiveBuffer is { } size) _listener.Server.ReceiveBufferSize = size;
             _listener.Start();
-            Ended = Run(destination, release);
+            Ended = Run(destination, release, receiveBuffer);
         }
 
         internal void Blackhole() => _blackhole = true;
+        internal void PauseInput() => _pauseInput = true;
 
-        private async Task Run(int destination, Task release)
+        private async Task Run(int destination, Task release, int? receiveBuffer)
         {
             var ct = _stop.Token;
             try
             {
                 using var incoming = await _listener.AcceptTcpClientAsync(ct);
+                if (receiveBuffer is { } size) incoming.ReceiveBufferSize = size;
                 using var outgoing = new TcpClient();
                 await outgoing.ConnectAsync(IPAddress.Loopback, destination, ct);
                 _accepted.TrySetResult();
                 await release.WaitAsync(ct);
-                var pumpIn = Pump(incoming.GetStream(), outgoing.GetStream(), ct);
-                var pumpOut = Pump(outgoing.GetStream(), incoming.GetStream(), ct);
+                var pumpIn = Pump(incoming.GetStream(), outgoing.GetStream(), inbound: true, ct);
+                var pumpOut = Pump(outgoing.GetStream(), incoming.GetStream(), inbound: false, ct);
                 await Task.WhenAny(pumpIn, pumpOut);
                 incoming.Close();
                 outgoing.Close();
@@ -305,12 +426,19 @@ public sealed class ConnectionLifecycleTests : IDisposable
             catch (ObjectDisposedException) { }
         }
 
-        private async Task Pump(Stream from, Stream to, CancellationToken ct)
+        private async Task Pump(Stream from, Stream to, bool inbound, CancellationToken ct)
         {
             var buffer = new byte[4096];
             int size;
             while ((size = await from.ReadAsync(buffer, ct)) != 0)
+            {
+                if (inbound && _pauseInput)
+                {
+                    _inputPaused.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
                 if (!_blackhole) await to.WriteAsync(buffer.AsMemory(0, size), ct);
+            }
         }
 
         public async ValueTask DisposeAsync()

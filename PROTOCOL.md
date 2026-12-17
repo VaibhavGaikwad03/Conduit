@@ -210,9 +210,9 @@ the peer's stored public-key pin. An automatic dial cannot lift that pause.
 
 After selection, either endpoint sends a ping with a fresh envelope ID after
 15 seconds, and sends the next probe 15 seconds after a reply. One ping is
-outstanding per socket. A pong echoes
-that ID in `replyTo`. The sender measures round-trip time using a monotonic
-clock and closes the session if there is no matching reply within 10 seconds.
+outstanding per socket. A pong echoes that ID in `replyTo`. The 10-second
+deadline covers queueing, the local write and the reply. Reported round-trip
+time uses a monotonic clock starting when the writer takes the ping.
 Closing a session revokes its video and pairing resources and cancels file
 operations tied to that session.
 
@@ -222,6 +222,66 @@ the one outstanding probe. Crossed dials with older peers do not have the
 two-sided selection guarantee. The existing handshake transcript and encryption
 cover all added fields and messages. After a manual disconnect from an older peer,
 an explicit connect from the updated device clears its pause.
+
+### Control-session scheduling and backpressure
+
+Windows and Android use one encrypted packet writer per established TCP session.
+These local limits apply independently to each priority lane. Byte accounting
+uses the UTF-8 envelope, GCM overhead and four-byte length prefix. Ready limits
+include the frame being written. Each lane also has room for up to four reliable
+sends waiting for ready capacity, with a separate byte budget equal to its ready
+budget.
+
+| Priority | Ready packets | Ready bytes | Sends in this lane |
+| --- | ---: | ---: | --- |
+| Critical | 16 | 256 KiB | Ping/pong, pairing, disconnect and unpair |
+| Interactive | 32 | 256 KiB | Keyboard, mouse, touch, video controls and feature commands |
+| Normal | 32 | 1 MiB | Clipboard, notifications and device status |
+| Bulk | 16 | 2 MiB | File offers, chunks, completion and large feature replies |
+
+The total outgoing budget is 112 packets and 7 MiB of accounted wire bytes per
+session, including the writer and waiting producers. A single outbound encrypted
+control frame is limited to 1 MiB and must fit its lane. This accounting excludes
+temporary serialization and encryption buffers, object metadata and OS socket
+buffers. The dedicated encrypted file and video streams have their own sockets.
+
+The writer uses a weighted rotation of eight critical, four interactive, two
+normal and one bulk slot. It skips empty lanes and preserves FIFO order within
+each lane, including waiting producers. All file offers, chunks and completions
+share the bulk lane. Input press, move and release events share the interactive
+lane. A pairing responder enables feature traffic after its final acknowledgment
+has been written. Consecutive absolute moves can replace the previous pending
+move. Button/key events and relative moves are ordering barriers. Relative
+deltas are sent individually. Consecutive pending battery, device and media
+state snapshots of the same type can replace the older snapshot.
+
+Admission reports `Accepted` or an immediate rejection/cancellation. Completion
+reports `Transmitted`, `Rejected`, `Cancelled`, `Failed` or `Coalesced`.
+`Transmitted` means the local socket write finished. Service execution and peer
+receipt require their own acknowledgment where the protocol has one. Reliable
+producers await local transmission and receive an explicit rejection if the
+waiting room is full or the frame is oversized. Snapshots can be rejected under
+pressure. Closing a session releases queued packets and waiters immediately and
+closes the socket to interrupt the active frame. A best-effort farewell cancels
+the backlog and gets up to one second on the same writer. Queued packets never
+carry over to a replacement session.
+
+Incoming headers are checked before allocation. Identity and selection frames
+are limited to 64 KiB and the key confirmation has an exact size. Control frames
+up to the existing 16 MiB limit are readable on authenticated sessions. Other encrypted
+sessions accept up to 1 MiB per frame. Heartbeats are handled on the reader and
+bypass a FIFO feature dispatcher with 32 queued packets and a 16 MiB budget
+including the active handler, reduced to 2 MiB before authentication. Overflow ends the
+session because dropping a reliable frame or stopping the reader could break
+ordering or hide heartbeats. Malformed frames end the session. Feature work that
+already runs off the dispatcher, such as searches and file requests, admits at
+most eight jobs per session. Timing a heartbeat still depends on the socket
+making progress. TCP cannot interleave a ping with a partially written frame or
+overtake bytes already accepted by the OS.
+
+Queue snapshots expose current and peak depth/bytes, dropped and coalesced
+updates, failures, writes started, and total and maximum time before writing.
+The scheduler adds no wire fields and keeps protocol v4.
 
 ## 6. First-time pairing with numeric comparison
 

@@ -8,12 +8,15 @@ import io.conduit.model.ConnectionState
 import io.conduit.model.DeviceInfo
 import io.conduit.model.DeviceType
 import io.conduit.model.PairedDevice
+import io.conduit.protocol.Packet
+import io.conduit.protocol.PacketType
 import io.conduit.storage.AppStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.selects.select
@@ -32,6 +35,7 @@ import java.net.Socket
 import java.net.SocketException
 import java.security.KeyStore
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 
 class ConnectionLifecycleTest {
@@ -44,6 +48,37 @@ class ConnectionLifecycleTest {
             context.deleteSharedPreferences(alias)
             keys.deleteEntry(alias)
             directory.deleteRecursively()
+        }
+    }
+
+    @Test fun numericPairingSendsTheFinalAcknowledgmentBeforeNewFeatureTraffic() = runBlocking {
+        val a = ConduitNode(store("a-pairing-order"), 0, false)
+        val b = ConduitNode(store("b-pairing-order"), 0, false)
+        a.start()
+        b.start()
+        try {
+            withTimeout(10_000) {
+                val aPrompt = CompletableDeferred<PairingPrompt>()
+                val bPrompt = CompletableDeferred<PairingPrompt>()
+                val sent = CompletableDeferred<PacketSend>()
+                val received = CompletableDeferred<Unit>()
+                a.onPairingRequest = { aPrompt.complete(it) }
+                b.onPairingRequest = { bPrompt.complete(it) }
+                a.onPacket = { _, packet, _ -> if (packet.type == PacketType.CLIPBOARD) received.complete(Unit) }
+                b.onPeerConnected = { sent.complete(b.sendTo(a.self.deviceId, Packet.create(PacketType.CLIPBOARD))) }
+                a.startPairing(address(b))
+                val left = aPrompt.await()
+                val right = bPrompt.await()
+                assertEquals(left.code, right.code)
+                left.respond(true)
+                right.respond(true)
+                assertEquals(SendStatus.TRANSMITTED, sent.await().await())
+                received.await()
+                assertTrue(a.isConnected(b.self.deviceId) && b.isConnected(a.self.deviceId))
+            }
+        } finally {
+            a.stop().join()
+            b.stop().join()
         }
     }
 
@@ -152,6 +187,64 @@ class ConnectionLifecycleTest {
             a.stop()
             b.stop()
             relay.close()
+            a.stop().join()
+            b.stop().join()
+        }
+    }
+
+    @Test fun heartbeatsBypassBlockedFeatureDispatchAndFilePacketsRemainOrdered() = runBlocking {
+        val (first, second) = pairedStores()
+        val a = ConduitNode(first, 0, false)
+        val b = ConduitNode(second, 0, false)
+        a.start()
+        b.start()
+        val release = CountDownLatch(1)
+        try {
+            withTimeout(24_000) {
+                val aOnline = CompletableDeferred<Unit>()
+                val bOnline = CompletableDeferred<Unit>()
+                val blocked = CompletableDeferred<Unit>()
+                val completed = CompletableDeferred<Unit>()
+                val sequence = mutableListOf<Int>()
+                a.onPeerConnected = { aOnline.complete(Unit) }
+                b.onPeerConnected = { bOnline.complete(Unit) }
+                b.onPacket = { _, packet, _ ->
+                    when (packet.type) {
+                        PacketType.FILE_OFFER -> {
+                            blocked.complete(Unit)
+                            release.await()
+                        }
+                        PacketType.FILE_CHUNK -> sequence.add(packet.getInt("seq"))
+                        PacketType.FILE_COMPLETE -> completed.complete(Unit)
+                    }
+                }
+                a.connect(address(b))
+                aOnline.await()
+                bOnline.await()
+                val sender = checkNotNull(a.authenticatedSessionFor(b.self.deviceId))
+                val receiver = checkNotNull(b.authenticatedSessionFor(a.self.deviceId))
+                sender.sendAuthenticated(Packet.create(PacketType.FILE_OFFER))
+                blocked.await()
+                val data = "x".repeat(86 * 1024)
+                val sends = (0 until 16).map { seq -> sender.enqueue(Packet.create(PacketType.FILE_CHUNK) {
+                    put("seq", seq)
+                    put("dataB64", data)
+                }) } + sender.enqueue(Packet.create(PacketType.FILE_COMPLETE))
+                for (send in sends) assertEquals(SendStatus.TRANSMITTED, send.await())
+                while (sender.roundTripMs == null || receiver.roundTripMs == null) delay(20)
+
+                assertFalse(completed.isCompleted)
+                assertTrue(sender.isAuthenticated && receiver.isAuthenticated)
+                val metrics = sender.sendQueueMetrics
+                android.util.Log.i("ConduitQueueTest", "Loopback with blocked feature dispatch: " +
+                    "RTT ${sender.roundTripMs}/${receiver.roundTripMs} ms, peak ${metrics.peakDepth} packets/" +
+                    "${metrics.peakBytes} wire bytes, max queue wait ${metrics.maxWaitNanos / 1_000_000.0} ms")
+                release.countDown()
+                completed.await()
+                assertEquals((0 until 16).toList(), sequence)
+            }
+        } finally {
+            release.countDown()
             a.stop().join()
             b.stop().join()
         }

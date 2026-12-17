@@ -25,6 +25,7 @@ import io.conduit.runtime.TransferUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -87,10 +88,11 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
         node.authenticatedSessionFor(deviceId)?.let { sendFile(it, uri) }
     }
 
-    internal fun sendFile(session: PeerConnection, uri: Uri) {
-        scope.launch {
+    internal fun sendFile(session: PeerConnection, uri: Uri): Job {
+        return scope.launch {
             var transferId: String? = null
             var name = "file"
+            var offered = false
             try {
                 name = queryName(uri)
                 val size = querySize(uri)
@@ -98,7 +100,7 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
                 // Big files take the fast raw-stream path when we can reach the peer directly.
                 val s = stream
                 if (s != null && size >= STREAM_THRESHOLD && session.remoteAddress != null && session.isAuthenticated) {
-                    s.sendFile(session, uri, name, size)
+                    s.sendFile(session, uri, name, size).join()
                     return@launch
                 }
 
@@ -111,6 +113,7 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
                     put("transferId", id); put("name", name)
                     put("size", size); put("mime", "application/octet-stream")
                 })
+                offered = true
 
                 val sha = MessageDigest.getInstance("SHA-256")
                 var sent = 0L
@@ -149,11 +152,13 @@ class FileFeature(private val context: Context, private val node: ConduitNode) {
                 val id = transferId
                 if (id != null) {
                     // Tell the receiver we failed so it doesn't hang at 0%.
-                    try {
-                        session.sendAuthenticated(Packet.create(PacketType.FILE_COMPLETE) {
-                            put("transferId", id); put("ok", false)
-                        })
-                    } catch (_: Exception) {}
+                    if (offered && session.isAuthenticated) {
+                        try {
+                            session.sendAuthenticated(Packet.create(PacketType.FILE_COMPLETE) {
+                                put("transferId", id); put("ok", false)
+                            })
+                        } catch (_: Exception) { session.close("file-complete-send-failed") }
+                    }
                     ConduitRuntime.upsertTransfer(TransferUi(id, name, sending = true, 0, 0, failed = true))
                     autoRemove(id)
                 }

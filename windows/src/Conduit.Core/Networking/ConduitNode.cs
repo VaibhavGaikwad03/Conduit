@@ -610,15 +610,19 @@ public sealed class ConduitNode : IAsyncDisposable
                 else _ = conn.DisposeAsync();
                 return false;
             case PairingOutcome.Confirmed:
-                if (attempt.Transaction.HasExpired(Environment.TickCount64) || !TrustPeer(conn, peer))
+                if (attempt.Transaction.HasExpired(Environment.TickCount64) || !SavePeerPin(conn, peer))
                 {
                     EndPairing(attempt);
                     _ = SendPairingAsync(conn, attempt.Transaction.Cancel().Reply!, closeAfter: true);
                     return false;
                 }
-                if (update.Reply is { } approval) _ = SendPairingAsync(conn, approval);
                 EndPairing(attempt);
-                return true;
+                if (update.Reply is not { } approval) return MarkPaired(conn, peer);
+
+                var acknowledged = CompletePairingAsync(conn, peer, SendPairingAsync(conn, approval));
+                conn.PairingAcknowledgment = acknowledged;
+                TrackLocked(acknowledged);
+                return false;
             default:
                 Task<bool> sent = update.Reply is { } reply ? SendPairingAsync(conn, reply) : Task.FromResult(true);
                 if (update.Code is { } code)
@@ -694,7 +698,7 @@ public sealed class ConduitNode : IAsyncDisposable
     private bool IsCurrentSession(PeerConnection conn, DeviceInfo peer) =>
         conn.IsReady && _peers.TryGetValue(peer.DeviceId, out var current) && current == conn;
 
-    private bool TrustPeer(PeerConnection conn, DeviceInfo peer)
+    private bool SavePeerPin(PeerConnection conn, DeviceInfo peer)
     {
         if (!IsCurrentSession(conn, peer) || conn.PeerPublicKey is not { } publicKey)
             return false;
@@ -706,8 +710,24 @@ public sealed class ConduitNode : IAsyncDisposable
             _log.Warning("Rejected pairing because the stored identity key differs");
             return false;
         }
-        peer.IsPaired = true;
+        return true;
+    }
+
+    private async Task CompletePairingAsync(PeerConnection conn, DeviceInfo peer, Task<bool> sent)
+    {
+        if (!await sent.ConfigureAwait(false)) return;
+        lock (_pairingLock)
+        {
+            if (MarkPaired(conn, peer)) NotifyPaired(conn, peer);
+        }
+    }
+
+    private bool MarkPaired(PeerConnection conn, DeviceInfo peer)
+    {
+        if (!IsCurrentSession(conn, peer)) return false;
         conn.MarkAuthenticated();
+        if (!conn.IsAuthenticated) return false;
+        peer.IsPaired = true;
         if (_known.TryGetValue(peer.DeviceId, out var entry)) entry.IsPaired = true;
         var socket = _sockets.FirstOrDefault(pair => pair.Value == conn).Key;
         if (socket is not null) _pending.Remove(socket);
@@ -851,17 +871,13 @@ public sealed class ConduitNode : IAsyncDisposable
                 InvalidatePairing(conn);
                 if (authenticated)
                 {
-                    var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    TrackLocked(async () =>
+                    farewell = Task.Run(async () =>
                     {
-                        try
-                        {
-                            await conn.CloseWithAsync(Packet.Create(forget ? PacketType.Unpair : PacketType.Disconnect))
-                                .ConfigureAwait(false);
-                        }
-                        finally { finished.TrySetResult(); }
+                        await conn.CloseWithAsync(Packet.Create(forget ? PacketType.Unpair : PacketType.Disconnect))
+                            .ConfigureAwait(false);
+                        lock (_pairingLock) RefreshStateLocked(id);
                     });
-                    farewell = finished.Task;
+                    TrackLocked(farewell);
                 }
                 else conn.Close("left-unauthenticated-session");
             }
@@ -877,34 +893,19 @@ public sealed class ConduitNode : IAsyncDisposable
         return farewell;
     }
 
-    public async Task<bool> SendToAsync(string deviceId, Packet packet)
+    public Task<SendStatus> SendToResultAsync(string deviceId, Packet packet, CancellationToken ct = default)
     {
-        if (_peers.TryGetValue(deviceId, out var conn))
-        {
-            if (packet.Type is not (PacketType.Ping or PacketType.Pong) && !conn.IsAuthenticated)
-                return false;
-            try
-            {
-                await conn.SendAsync(packet).ConfigureAwait(false);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _log.Warning(ex, "Send to {Id} failed", deviceId);
-            }
-        }
-        else
-        {
-            _log.Debug("No active connection to {Id}; dropping {Type}", deviceId, packet.Type);
-        }
-        return false;
+        return _peers.TryGetValue(deviceId, out var conn) &&
+            (conn.IsAuthenticated || packet.Type is PacketType.Ping or PacketType.Pong)
+            ? conn.SendResultAsync(packet, ct)
+            : Task.FromResult(SendStatus.Rejected);
     }
 
-    public async Task BroadcastAsync(Packet packet)
-    {
-        foreach (var id in _peers.Keys)
-            await SendToAsync(id, packet).ConfigureAwait(false);
-    }
+    public async Task<bool> SendToAsync(string deviceId, Packet packet) =>
+        await SendToResultAsync(deviceId, packet).ConfigureAwait(false) == SendStatus.Transmitted;
+
+    public Task<SendStatus[]> BroadcastAsync(Packet packet) =>
+        Task.WhenAll(_peers.Keys.Select(id => SendToResultAsync(id, packet)));
 
     public ValueTask DisposeAsync()
     {
