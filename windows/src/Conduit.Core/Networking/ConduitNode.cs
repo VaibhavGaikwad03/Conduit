@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using Conduit.Core.Logging;
 using Conduit.Core.Models;
 using Conduit.Core.Protocol;
@@ -40,13 +41,14 @@ public sealed class ConduitNode : IAsyncDisposable
     private readonly DeviceDiscovery _discovery;
     private readonly ConcurrentDictionary<string, PeerConnection> _peers = new();
     private readonly ConcurrentDictionary<string, DeviceInfo> _known = new();
+    private readonly object _pairingLock = new();
 
     // Devices the user manually disconnected: don't auto-reconnect until they reconnect.
     private readonly ConcurrentDictionary<string, byte> _suppressReconnect = new();
 
     // Devices with an outbound dial already in flight — stops a second beacon from
     // opening a duplicate connection before the first has finished its handshake.
-    private readonly ConcurrentDictionary<string, byte> _connecting = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _connecting = new();
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -128,7 +130,7 @@ public sealed class ConduitNode : IAsyncDisposable
 
     private async Task HandleConnectionAsync(TcpClient client, CancellationToken ct)
     {
-        var conn = new PeerConnection(client, _crypto, _self);
+        var conn = new PeerConnection(client, _crypto, _self, _store);
         WireConnection(conn);
         await conn.RunAsync(ct).ConfigureAwait(false);
     }
@@ -174,24 +176,36 @@ public sealed class ConduitNode : IAsyncDisposable
         // An explicit connect clears any manual-disconnect suppression.
         _suppressReconnect.TryRemove(device.DeviceId, out _);
         if (_peers.ContainsKey(device.DeviceId) || device.IpAddress is null) return;
-        // Coalesce concurrent dials: if one is already in flight for this device, skip.
-        if (!_connecting.TryAdd(device.DeviceId, 0)) return;
+        // Pairing and discovery can share the same in-flight handshake.
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = _connecting.GetOrAdd(device.DeviceId, ready);
+        if (pending != ready)
+        {
+            await pending.Task.ConfigureAwait(false);
+            return;
+        }
+        var client = new TcpClient();
         try
         {
             _log.Information("Connecting to {Device} @ {Ip}:{Port}", device, device.IpAddress, device.TcpPort);
-            var client = new TcpClient();
-            await client.ConnectAsync(device.IpAddress, device.TcpPort).ConfigureAwait(false);
-            var conn = new PeerConnection(client, _crypto, _self);
+            var ct = _cts!.Token;
+            using var dialTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            dialTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+            await client.ConnectAsync(device.IpAddress, device.TcpPort, dialTimeout.Token).ConfigureAwait(false);
+            var conn = new PeerConnection(client, _crypto, _self, _store, device.DeviceId);
             WireConnection(conn);
-            _ = conn.RunAsync(_cts!.Token);
+            _ = conn.RunAsync(ct);
+            await conn.HandshakeFinished.ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            client.Dispose();
             _log.Warning(ex, "Failed to connect to {Device}", device);
         }
         finally
         {
             _connecting.TryRemove(device.DeviceId, out _);
+            ready.TrySetResult();
         }
     }
 
@@ -201,7 +215,7 @@ public sealed class ConduitNode : IAsyncDisposable
         {
             // A completed session means someone reconnected on purpose — allow auto-reconnect again.
             _suppressReconnect.TryRemove(peer.DeviceId, out byte _);
-            peer.IsPaired = _store.IsPaired(peer.DeviceId);
+            peer.IsPaired = conn.IsAuthenticated;
 
             // Keep exactly one live session per peer. A burst of duplicate connections
             // (both sides dialing, or several beacons before the first handshake lands)
@@ -240,7 +254,7 @@ public sealed class ConduitNode : IAsyncDisposable
 
     private void OnPacket(PeerConnection conn, Packet packet)
     {
-        if (conn.Peer is not { } peer) return;
+        if (conn.Peer is not { } peer || !IsCurrentSession(conn, peer)) return;
 
         switch (packet.Type)
         {
@@ -248,7 +262,7 @@ public sealed class ConduitNode : IAsyncDisposable
                 HandlePairRequest(conn, peer, packet);
                 return;
             case PacketType.PairResponse:
-                HandlePairResponse(peer, packet);
+                HandlePairResponse(conn, peer, packet);
                 return;
             case PacketType.Disconnect:
                 _log.Information("{Peer} disconnected", peer);
@@ -256,22 +270,25 @@ public sealed class ConduitNode : IAsyncDisposable
                 _ = conn.DisposeAsync();
                 return;
             case PacketType.Unpair:
-                // The peer forgot us — drop our pairing too so both sides return to a clean
-                // unpaired state instead of one side endlessly trying to reconnect/re-pair.
+                lock (_pairingLock)
+                {
+                    if (!conn.IsAuthenticated)
+                    {
+                        _log.Warning("Rejected unpair from an unauthenticated session");
+                        return;
+                    }
+                    _suppressReconnect[peer.DeviceId] = 1;
+                    _store.RemovePaired(peer.DeviceId);
+                    peer.IsPaired = false;
+                    _ = conn.DisposeAsync();
+                }
                 _log.Information("{Peer} asked to unpair", peer);
-                _store.RemovePaired(peer.DeviceId);
-                peer.IsPaired = false;
-                _suppressReconnect[peer.DeviceId] = 1;
-                _ = conn.DisposeAsync();
                 DevicesChanged?.Invoke(this, EventArgs.Empty);
                 return;
             default:
-                // Security gate: only paired peers may use features. An unpaired peer can still
-                // complete the handshake and exchange pair-request/response (handled above), but
-                // every feature packet is dropped until it's actually paired.
-                if (!_store.IsPaired(peer.DeviceId))
+                if (!conn.IsAuthenticated)
                 {
-                    _log.Warning("Dropping {Type} from unpaired peer {Peer}", packet.Type, peer);
+                    _log.Warning("Dropped {Type} from an unauthenticated session", packet.Type);
                     return;
                 }
                 PacketReceived?.Invoke(this, new PacketEventArgs(peer, packet));
@@ -283,9 +300,13 @@ public sealed class ConduitNode : IAsyncDisposable
 
     private void HandlePairRequest(PeerConnection conn, DeviceInfo peer, Packet packet)
     {
-        string code = packet.GetString("code") ?? "------";
-        string publicKey = packet.GetString("publicKey") ?? "";
-        _log.Information("Pair request from {Peer}, code {Code}", peer, code);
+        string? code = packet.GetString("code");
+        if (code is null || code.Length != 6 || !code.All(char.IsAsciiDigit))
+        {
+            _log.Warning("Rejected pairing request with an invalid code");
+            return;
+        }
+        _log.Information("Pair request from {Peer}", peer);
 
         // The decision comes back through respond(), so the UI can confirm the code with a
         // non-blocking prompt instead of a modal that stalls this connection's read loop.
@@ -293,21 +314,14 @@ public sealed class ConduitNode : IAsyncDisposable
         void Respond(bool accepted)
         {
             if (Interlocked.Exchange(ref answered, 1) != 0) return; // honour only the first answer
+            if (!IsCurrentSession(conn, peer)) return;
 
-            if (accepted && !string.IsNullOrEmpty(publicKey))
-            {
-                _store.AddPaired(new PairedDevice
-                {
-                    DeviceId = peer.DeviceId, Name = peer.Name, Type = peer.Type, PublicKey = publicKey
-                });
-                peer.IsPaired = true;
-                PruneStaleDuplicates(peer);
-            }
+            accepted = accepted && TrustPeer(conn, peer);
 
             var response = Packet.Create(PacketType.PairResponse, b =>
             {
                 b["accepted"] = accepted;
-                b["publicKey"] = _crypto.PublicKeyBase64;
+                b["requestId"] = packet.Id;
             });
             if (accepted)
             {
@@ -328,7 +342,7 @@ public sealed class ConduitNode : IAsyncDisposable
 
         // Auto-accept a peer we already trust (if enabled); otherwise ask the UI. With no UI
         // wired we reject — the 6-digit code must be confirmed by a human, never silently.
-        if (_store.Config.AutoAcceptFromPaired && _store.IsPaired(peer.DeviceId))
+        if (_store.Config.AutoAcceptFromPaired && conn.IsAuthenticated)
             Respond(true);
         else if (PairingRequested is { } handler)
             handler(this, new PairingRequestEventArgs(peer, code, Respond));
@@ -336,29 +350,44 @@ public sealed class ConduitNode : IAsyncDisposable
             Respond(false);
     }
 
-    private void HandlePairResponse(DeviceInfo peer, Packet packet)
+    private void HandlePairResponse(PeerConnection conn, DeviceInfo peer, Packet packet)
     {
-        bool accepted = packet.GetBool("accepted");
-        string publicKey = packet.GetString("publicKey") ?? "";
-        _log.Information("Pair response from {Peer}: accepted={Accepted}", peer, accepted);
-        if (accepted && !string.IsNullOrEmpty(publicKey))
+        if (!conn.ConsumePairResponse(packet.GetString("requestId")))
         {
-            _store.AddPaired(new PairedDevice
+            _log.Warning("Ignored unsolicited pairing response");
+            return;
+        }
+        bool accepted = packet.GetBool("accepted");
+        _log.Information("Pair response from {Peer}: accepted={Accepted}", peer, accepted);
+        if (accepted && TrustPeer(conn, peer))
+            DevicesChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private bool IsCurrentSession(PeerConnection conn, DeviceInfo peer) =>
+        conn.IsEncrypted && _peers.TryGetValue(peer.DeviceId, out var current) && current == conn;
+
+    private bool TrustPeer(PeerConnection conn, DeviceInfo peer)
+    {
+        lock (_pairingLock)
+        {
+            if (!IsCurrentSession(conn, peer) || conn.PeerPublicKey is not { } publicKey)
+                return false;
+            if (!_store.TryAddPaired(new PairedDevice
             {
                 DeviceId = peer.DeviceId, Name = peer.Name, Type = peer.Type, PublicKey = publicKey
-            });
+            }))
+            {
+                _log.Warning("Rejected pairing because the stored identity key differs");
+                return false;
+            }
             peer.IsPaired = true;
-            PruneStaleDuplicates(peer);
-            DevicesChanged?.Invoke(this, EventArgs.Empty);
         }
+        PruneStaleDuplicates(peer);
+        return true;
     }
 
     /// <summary>
-    /// Remove paired-but-offline entries that are almost certainly stale duplicates of a device
-    /// that just came online or paired: same name and type, a different id, and not currently
-    /// connected. This happens when a peer is reinstalled and returns under a new identity,
-    /// orphaning the old pairing so the same phone shows up twice. Only prunes once we trust the
-    /// live device (it's paired), so a genuinely different offline device is left alone.
+    /// Trim stale discovery entries while retaining every stored pairing.
     /// </summary>
     private void PruneStaleDuplicates(DeviceInfo live)
     {
@@ -366,6 +395,7 @@ public sealed class ConduitNode : IAsyncDisposable
         var stale = _known.Values
             .Where(d => d.DeviceId != live.DeviceId
                         && !_peers.ContainsKey(d.DeviceId)
+                        && !_store.IsPaired(d.DeviceId)
                         && d.Type == live.Type
                         && string.Equals(d.Name, live.Name, StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -374,7 +404,6 @@ public sealed class ConduitNode : IAsyncDisposable
         foreach (var d in stale)
         {
             _known.TryRemove(d.DeviceId, out _);
-            _store.RemovePaired(d.DeviceId);
             _suppressReconnect.TryRemove(d.DeviceId, out _);
             _log.Information("Pruned stale duplicate {Old}, superseded by {New}", d, live);
         }
@@ -387,18 +416,15 @@ public sealed class ConduitNode : IAsyncDisposable
         if (!_peers.TryGetValue(device.DeviceId, out var conn))
         {
             await ConnectAsync(device).ConfigureAwait(false);
-            await Task.Delay(500).ConfigureAwait(false);
             _peers.TryGetValue(device.DeviceId, out conn);
         }
         if (conn is null) throw new InvalidOperationException("Not connected to device");
 
-        string code = Random.Shared.Next(0, 1_000_000).ToString("D6");
-        await conn.SendAsync(Packet.Create(PacketType.PairRequest, b =>
-        {
-            b["publicKey"] = _crypto.PublicKeyBase64;
-            b["code"] = code;
-        })).ConfigureAwait(false);
-        _log.Information("Started pairing with {Device}, code {Code}", device, code);
+        string code = RandomNumberGenerator.GetInt32(1_000_000).ToString("D6");
+        var request = Packet.Create(PacketType.PairRequest, b => b["code"] = code);
+        conn.ExpectPairResponse(request.Id);
+        await conn.SendAsync(request).ConfigureAwait(false);
+        _log.Information("Started pairing with {Device}", device);
         return code;
     }
 
@@ -406,21 +432,15 @@ public sealed class ConduitNode : IAsyncDisposable
 
     public bool IsConnected(string deviceId) => _peers.ContainsKey(deviceId);
 
-    /// <summary>The last-known IP of a device, for opening a side channel (e.g. the file stream).</summary>
+    /// <summary>The address of the live authenticated peer for opening feature side channels.</summary>
     public string? IpFor(string deviceId) =>
-        _known.TryGetValue(deviceId, out var d) ? d.IpAddress : null;
+        _peers.TryGetValue(deviceId, out var conn) && conn.IsAuthenticated ? conn.RemoteAddress : null;
 
     /// <summary>
-    /// The AES-256 session key shared with a paired peer, derived from its stored public key.
-    /// It's deterministic (ECDH), so the file-stream side channel can encrypt with the same key
-    /// the main session uses, without holding a reference to the live connection.
+    /// The file-stream key for a live, authenticated session.
     /// </summary>
-    public byte[]? SessionKeyFor(string deviceId)
-    {
-        var pub = _store.GetPaired(deviceId)?.PublicKey;
-        if (string.IsNullOrEmpty(pub)) return null;
-        try { return _crypto.DeriveSessionKey(pub); } catch { return null; }
-    }
+    public byte[]? SessionKeyFor(string deviceId) =>
+        _peers.TryGetValue(deviceId, out var conn) ? conn.FileStreamKey : null;
 
     /// <summary>
     /// Drop the live session with a device and stop auto-reconnecting to it until the user
@@ -448,13 +468,13 @@ public sealed class ConduitNode : IAsyncDisposable
     {
         // Tell the peer to forget us too, so it doesn't keep the pairing and immediately try to
         // reconnect/re-pair, leaving the two sides in a mismatched paired/unpaired limbo.
-        if (_peers.TryGetValue(deviceId, out var conn))
+        if (_peers.TryGetValue(deviceId, out var conn) && conn.IsAuthenticated)
         {
             try { await conn.SendAsync(Packet.Create(PacketType.Unpair)).ConfigureAwait(false); }
             catch (Exception ex) { _log.Debug(ex, "Could not send unpair notice to {Id}", deviceId); }
         }
         await DisconnectAsync(deviceId).ConfigureAwait(false);
-        _store.RemovePaired(deviceId);
+        lock (_pairingLock) _store.RemovePaired(deviceId);
         _known.TryRemove(deviceId, out _);
         _suppressReconnect.TryRemove(deviceId, out _);
         _log.Information("Forgot device {Id}", deviceId);
@@ -465,6 +485,8 @@ public sealed class ConduitNode : IAsyncDisposable
     {
         if (_peers.TryGetValue(deviceId, out var conn))
         {
+            if (packet.Type is not (PacketType.Ping or PacketType.Pong) && !conn.IsAuthenticated)
+                return false;
             try
             {
                 await conn.SendAsync(packet).ConfigureAwait(false);

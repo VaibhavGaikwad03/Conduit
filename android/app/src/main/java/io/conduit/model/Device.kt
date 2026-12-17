@@ -11,7 +11,7 @@ data class DeviceInfo(
     var type: DeviceType = DeviceType.UNKNOWN,
     var ipAddress: String? = null,
     var tcpPort: Int = Ports.TCP,
-    var protocol: Int = 1,
+    var protocol: Int = Ports.PROTOCOL_VERSION,
     var lastSeen: Long = System.currentTimeMillis(),
     var state: ConnectionState = ConnectionState.DISCOVERED,
     var isPaired: Boolean = false,
@@ -32,5 +32,5 @@ object Ports {
     const val WEBCAM = 5463
     const val SCREEN = 5464
     const val FILE_STREAM = 5465 // raw, encrypted bulk file transfer (fast path for big files)
-    const val PROTOCOL_VERSION = 1
+    const val PROTOCOL_VERSION = 2
 }

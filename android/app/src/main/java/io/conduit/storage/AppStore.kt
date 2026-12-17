@@ -67,7 +67,7 @@ class AppStore(context: Context) {
                 deviceId = o.getString("deviceId"),
                 name = o.getString("name"),
                 type = runCatching { DeviceType.valueOf(o.getString("type")) }.getOrDefault(DeviceType.UNKNOWN),
-                publicKey = o.getString("publicKey"),
+                publicKey = o.opt("publicKey") as? String ?: "",
                 pairedAt = o.optLong("pairedAt", System.currentTimeMillis()),
             )
         }
@@ -77,12 +77,15 @@ class AppStore(context: Context) {
 
     fun getPaired(deviceId: String): PairedDevice? = pairedDevices().firstOrNull { it.deviceId == deviceId }
 
-    fun addPaired(device: PairedDevice) {
-        val list = pairedDevices().filter { it.deviceId != device.deviceId } + device
-        savePaired(list)
+    fun tryAddPaired(device: PairedDevice): Boolean = synchronized(pairedLock) {
+        val list = pairedDevices()
+        val existing = list.firstOrNull { it.deviceId == device.deviceId }
+        if (existing != null) return@synchronized existing.publicKey == device.publicKey
+        savePaired(list + device)
+        true
     }
 
-    fun removePaired(deviceId: String) {
+    fun removePaired(deviceId: String) = synchronized(pairedLock) {
         savePaired(pairedDevices().filter { it.deviceId != deviceId })
     }
 
@@ -98,5 +101,9 @@ class AppStore(context: Context) {
             })
         }
         prefs.edit().putString("paired", arr.toString()).apply()
+    }
+
+    private companion object {
+        val pairedLock = Any()
     }
 }

@@ -6,7 +6,7 @@ namespace Conduit.Core.Security;
 /// Handles the per-device key pair and per-session symmetric encryption.
 ///
 /// Key exchange:  ECDH over NIST P-256 (built into .NET and Android's java.security).
-/// Session cipher: AES-256-GCM. The AES key = SHA-256(ECDH shared secret).
+/// Session cipher: AES-256-GCM with keys bound to the handshake transcript.
 ///
 /// Public keys are exchanged as base64 SubjectPublicKeyInfo (X.509) DER, which is the
 /// same encoding Android produces via X509EncodedKeySpec — so both sides interop.
@@ -42,13 +42,28 @@ public sealed class CryptoService
     /// <summary>Our public key, base64 SubjectPublicKeyInfo, to send in the identity packet.</summary>
     public string PublicKeyBase64 => Convert.ToBase64String(_ecdh.ExportSubjectPublicKeyInfo());
 
-    /// <summary>Derive the AES-256 session key from a peer's base64 public key.</summary>
-    public byte[] DeriveSessionKey(string peerPublicKeyB64)
+    internal byte[] DeriveSharedKey(string peerPublicKeyB64)
     {
+        if (peerPublicKeyB64.Length != 124)
+            throw new CryptographicException("Invalid P-256 public key encoding");
+        byte[] encoded = Convert.FromBase64String(peerPublicKeyB64);
+        if (Convert.ToBase64String(encoded) != peerPublicKeyB64)
+            throw new CryptographicException("Invalid P-256 public key encoding");
+
         using var peer = ECDiffieHellman.Create();
-        peer.ImportSubjectPublicKeyInfo(Convert.FromBase64String(peerPublicKeyB64), out _);
-        byte[] shared = _ecdh.DeriveRawSecretAgreement(peer.PublicKey);
-        return SHA256.HashData(shared);
+        peer.ImportSubjectPublicKeyInfo(encoded, out int bytesRead);
+        if (bytesRead != encoded.Length || peer.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7"
+            || !peer.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(encoded))
+            throw new CryptographicException("Invalid P-256 public key");
+
+        using var peerKey = peer.PublicKey;
+        return _ecdh.DeriveKeyFromHash(peerKey, HashAlgorithmName.SHA256);
+    }
+
+    internal static byte[] DeriveSessionKey(byte[] sharedKey, ReadOnlySpan<byte> label, byte[] transcriptHash)
+    {
+        // SP 800-108 counter-mode KDF with HMAC-SHA256 (one 256-bit output block).
+        return SP800108HmacCounterKdf.DeriveBytes(sharedKey, HashAlgorithmName.SHA256, label, transcriptHash, 32);
     }
 }
 
@@ -57,6 +72,7 @@ public sealed class SessionCipher
 {
     private const int NonceSize = 12;
     private const int TagSize = 16;
+    internal const int Overhead = NonceSize + TagSize;
     private readonly byte[] _key;
 
     public SessionCipher(byte[] key)

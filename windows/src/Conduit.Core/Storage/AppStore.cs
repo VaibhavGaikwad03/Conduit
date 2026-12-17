@@ -71,20 +71,24 @@ public sealed class AppStore
         }
     }
 
-    public bool IsPaired(string deviceId) => Config.PairedDevices.Any(d => d.DeviceId == deviceId);
+    public bool IsPaired(string deviceId) => GetPaired(deviceId) is not null;
 
-    public PairedDevice? GetPaired(string deviceId) =>
-        Config.PairedDevices.FirstOrDefault(d => d.DeviceId == deviceId);
+    public PairedDevice? GetPaired(string deviceId)
+    {
+        lock (_lock) return Config.PairedDevices.FirstOrDefault(d => d.DeviceId == deviceId);
+    }
 
-    public void AddPaired(PairedDevice device)
+    public bool TryAddPaired(PairedDevice device)
     {
         lock (_lock)
         {
-            Config.PairedDevices.RemoveAll(d => d.DeviceId == device.DeviceId);
+            if (GetPaired(device.DeviceId) is { } existing)
+                return existing.PublicKey == device.PublicKey;
             Config.PairedDevices.Add(device);
+            Save();
         }
-        Save();
         Log.Information("Paired with {Name} ({Id})", device.Name, device.DeviceId);
+        return true;
     }
 
     public void RemovePaired(string deviceId)

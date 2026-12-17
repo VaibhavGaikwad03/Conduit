@@ -8,6 +8,7 @@ import io.conduit.model.Ports
 import io.conduit.protocol.Packet
 import io.conduit.protocol.PacketType
 import io.conduit.storage.AppStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,8 +19,9 @@ import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.random.Random
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The engine tying discovery, connections, pairing and the encrypted session together.
@@ -44,13 +46,15 @@ class ConduitNode(private val store: AppStore) {
 
     private val peers = ConcurrentHashMap<String, PeerConnection>()
     private val known = ConcurrentHashMap<String, DeviceInfo>()
+    private val pairingLock = Any()
+    private val random = SecureRandom()
 
     // Devices the user manually disconnected: don't auto-reconnect until they reconnect.
     private val suppressReconnect = ConcurrentHashMap.newKeySet<String>()
 
     // Devices with an outbound dial already in flight — stops a second beacon from
     // opening a duplicate connection before the first has finished its handshake.
-    private val connecting = ConcurrentHashMap.newKeySet<String>()
+    private val connecting = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val discovery = DeviceDiscovery(self, ::onBeacon)
     private var serverSocket: ServerSocket? = null
 
@@ -59,7 +63,7 @@ class ConduitNode(private val store: AppStore) {
     var onPeerConnected: ((DeviceInfo) -> Unit)? = null
     var onPeerDisconnected: ((DeviceInfo) -> Unit)? = null
     var onPacket: ((DeviceInfo, Packet) -> Unit)? = null
-    /** Return true to accept a pairing request. Defaults to accepting (UI shows the code). */
+    /** Present the user's confirmation prompt and respond with their decision. */
     // The UI shows a confirm/reject dialog, then calls the provided respond() with the decision.
     var onPairingRequest: ((peer: DeviceInfo, code: String, respond: (Boolean) -> Unit) -> Unit)? = null
 
@@ -101,7 +105,7 @@ class ConduitNode(private val store: AppStore) {
     }
 
     private fun handleConnection(socket: Socket) {
-        val conn = PeerConnection(socket, crypto, self)
+        val conn = PeerConnection(socket, crypto, self, store)
         wire(conn)
         conn.start()
     }
@@ -136,32 +140,41 @@ class ConduitNode(private val store: AppStore) {
     }
 
     fun connect(device: DeviceInfo) {
+        connectWhenReady(device)
+    }
+
+    private fun connectWhenReady(device: DeviceInfo): CompletableDeferred<Unit> {
         // An explicit connect clears any manual-disconnect suppression.
         suppressReconnect.remove(device.deviceId)
-        if (peers.containsKey(device.deviceId) || device.ipAddress == null) return
-        // Coalesce concurrent dials: if one is already in flight for this device, skip.
-        if (!connecting.add(device.deviceId)) return
-        scope.launch {
+        if (peers.containsKey(device.deviceId) || device.ipAddress == null) return CompletableDeferred(Unit)
+        val ready = CompletableDeferred<Unit>()
+        connecting.putIfAbsent(device.deviceId, ready)?.let { return it }
+        val dial = scope.launch {
+            val socket = Socket()
             try {
                 log.i("Connecting to ${device.name} @ ${device.ipAddress}:${device.tcpPort}")
-                val socket = Socket()
                 socket.connect(InetSocketAddress(device.ipAddress, device.tcpPort), 5000)
-                val conn = PeerConnection(socket, crypto, self)
+                val conn = PeerConnection(socket, crypto, self, store, device.deviceId)
                 wire(conn)
                 conn.start()
+                conn.awaitHandshake()
             } catch (e: Exception) {
+                socket.close()
                 log.w(e, "Failed to connect to ${device.name}")
-            } finally {
-                connecting.remove(device.deviceId)
             }
         }
+        dial.invokeOnCompletion {
+            connecting.remove(device.deviceId, ready)
+            ready.complete(Unit)
+        }
+        return ready
     }
 
     private fun wire(conn: PeerConnection) {
         conn.onHandshaked = { peer ->
             // A completed session means someone reconnected on purpose — allow auto-reconnect again.
             suppressReconnect.remove(peer.deviceId)
-            peer.isPaired = store.isPaired(peer.deviceId)
+            peer.isPaired = conn.isAuthenticated
 
             // Keep exactly one live session per peer. A burst of duplicate connections
             // (both sides dialing, or several beacons before the first handshake lands)
@@ -194,35 +207,37 @@ class ConduitNode(private val store: AppStore) {
     }
 
     private fun onIncoming(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
+        if (!isCurrentSession(conn, peer)) return
         when (packet.type) {
             PacketType.PAIR_REQUEST -> handlePairRequest(conn, peer, packet)
-            PacketType.PAIR_RESPONSE -> handlePairResponse(peer, packet)
+            PacketType.PAIR_RESPONSE -> handlePairResponse(conn, peer, packet)
             PacketType.DISCONNECT -> {
                 log.i("${peer.name} disconnected")
                 suppressReconnect.add(peer.deviceId)
-                peers.remove(peer.deviceId)
+                if (!peers.remove(peer.deviceId, conn)) return
                 onPeerDisconnected?.invoke(peer)
                 onDevicesChanged?.invoke()
                 conn.close()
             }
             PacketType.UNPAIR -> {
-                // The peer forgot us — drop our pairing too so both sides return to a clean
-                // unpaired state instead of one side endlessly trying to reconnect/re-pair.
+                synchronized(pairingLock) {
+                    if (!conn.isAuthenticated || !isCurrentSession(conn, peer)) {
+                        log.w("Rejected unpair from an unauthenticated session")
+                        return
+                    }
+                    if (!peers.remove(peer.deviceId, conn)) return
+                    suppressReconnect.add(peer.deviceId)
+                    store.removePaired(peer.deviceId)
+                    peer.isPaired = false
+                }
                 log.i("${peer.name} asked to unpair")
-                store.removePaired(peer.deviceId)
-                peer.isPaired = false
-                suppressReconnect.add(peer.deviceId)
-                peers.remove(peer.deviceId)
                 onPeerDisconnected?.invoke(peer)
                 onDevicesChanged?.invoke()
                 conn.close()
             }
             else -> {
-                // Security gate: only paired peers may use features. An unpaired peer can still
-                // complete the handshake and exchange pair-request/response (handled above), but
-                // every feature packet is dropped until it's actually paired.
-                if (!store.isPaired(peer.deviceId)) {
-                    log.w("Dropping ${packet.type} from unpaired peer ${peer.name}")
+                if (!conn.isAuthenticated) {
+                    log.w("Dropped ${packet.type} from an unauthenticated session")
                     return
                 }
                 onPacket?.invoke(peer, packet)
@@ -233,23 +248,24 @@ class ConduitNode(private val store: AppStore) {
     // ---- Pairing --------------------------------------------------------------
 
     private fun handlePairRequest(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
-        val code = packet.getString("code") ?: "------"
-        val publicKey = packet.getString("publicKey") ?: ""
-        log.i("Pair request from ${peer.name}, code $code")
+        val code = packet.body.opt("code") as? String
+        if (code?.length != 6 || code.any { it !in '0'..'9' }) {
+            log.w("Rejected pairing request with an invalid code")
+            return
+        }
+        log.i("Pair request from ${peer.name}")
 
         // Ask the user (via the UI) to confirm the code before accepting. respond() runs when
         // they answer; only then do we trust the peer and reply. No UI wired → reject (the code
         // must be confirmed by a human — never silently auto-accept).
-        val respond: (Boolean) -> Unit = { accepted ->
+        val answered = AtomicBoolean()
+        val respond: (Boolean) -> Unit = { approved ->
             scope.launch {
-                if (accepted && publicKey.isNotEmpty()) {
-                    store.addPaired(PairedDevice(peer.deviceId, peer.name, peer.type, publicKey))
-                    peer.isPaired = true
-                    pruneStaleDuplicates(peer)
-                }
+                if (!answered.compareAndSet(false, true) || !isCurrentSession(conn, peer)) return@launch
+                val accepted = approved && trustPeer(conn, peer)
                 val response = Packet.create(PacketType.PAIR_RESPONSE) {
                     put("accepted", accepted)
-                    put("publicKey", crypto.publicKeyBase64)
+                    put("requestId", packet.id)
                 }
                 if (accepted) {
                     conn.send(response)
@@ -265,36 +281,48 @@ class ConduitNode(private val store: AppStore) {
         if (handler != null) handler(peer, code, respond) else respond(false)
     }
 
-    private fun handlePairResponse(peer: DeviceInfo, packet: Packet) {
-        val accepted = packet.getBool("accepted")
-        val publicKey = packet.getString("publicKey") ?: ""
-        log.i("Pair response from ${peer.name}: accepted=$accepted")
-        if (accepted && publicKey.isNotEmpty()) {
-            store.addPaired(PairedDevice(peer.deviceId, peer.name, peer.type, publicKey))
-            peer.isPaired = true
-            pruneStaleDuplicates(peer)
-            onDevicesChanged?.invoke()
+    private fun handlePairResponse(conn: PeerConnection, peer: DeviceInfo, packet: Packet) {
+        if (!conn.consumePairResponse(packet.body.opt("requestId") as? String)) {
+            log.w("Ignored unsolicited pairing response")
+            return
         }
+        val accepted = packet.getBool("accepted")
+        log.i("Pair response from ${peer.name}: accepted=$accepted")
+        if (accepted && trustPeer(conn, peer)) onDevicesChanged?.invoke()
+    }
+
+    private fun isCurrentSession(conn: PeerConnection, peer: DeviceInfo) =
+        conn.isEncrypted && peers[peer.deviceId] === conn
+
+    private fun trustPeer(conn: PeerConnection, peer: DeviceInfo): Boolean {
+        synchronized(pairingLock) {
+            if (!isCurrentSession(conn, peer)) return false
+            val key = conn.peerPublicKey ?: return false
+            if (!store.tryAddPaired(PairedDevice(peer.deviceId, peer.name, peer.type, key))) {
+                log.w("Rejected pairing because the stored identity key differs")
+                return false
+            }
+            peer.isPaired = true
+        }
+        pruneStaleDuplicates(peer)
+        return true
     }
 
     /**
-     * Remove paired-but-offline entries that are almost certainly stale duplicates of a device
-     * that just came online or paired: same name and type, a different id, and not currently
-     * connected. Happens when a peer is reinstalled and returns under a new identity, so the same
-     * device would otherwise show up twice. Only prunes once the live device is trusted (paired).
+     * Trim stale discovery entries while retaining every stored pairing.
      */
     private fun pruneStaleDuplicates(live: DeviceInfo) {
         if (!live.isPaired) return
         val stale = known.values.filter {
             it.deviceId != live.deviceId &&
                 !peers.containsKey(it.deviceId) &&
+                !store.isPaired(it.deviceId) &&
                 it.type == live.type &&
                 it.name.equals(live.name, ignoreCase = true)
         }
         if (stale.isEmpty()) return
         for (d in stale) {
             known.remove(d.deviceId)
-            store.removePaired(d.deviceId)
             suppressReconnect.remove(d.deviceId)
             log.i("Pruned stale duplicate ${d.name} (${d.deviceId}), superseded by ${live.name}")
         }
@@ -303,17 +331,13 @@ class ConduitNode(private val store: AppStore) {
 
     /** Begin pairing with a discovered device; returns the 6-digit code to show the user. */
     suspend fun startPairing(device: DeviceInfo): String {
-        if (!peers.containsKey(device.deviceId)) {
-            connect(device)
-            delay(600)
-        }
+        if (!peers.containsKey(device.deviceId)) connectWhenReady(device).await()
         val conn = peers[device.deviceId] ?: throw IllegalStateException("Not connected to device")
-        val code = Random.nextInt(0, 1_000_000).toString().padStart(6, '0')
-        conn.send(Packet.create(PacketType.PAIR_REQUEST) {
-            put("publicKey", crypto.publicKeyBase64)
-            put("code", code)
-        })
-        log.i("Started pairing with ${device.name}, code $code")
+        val code = random.nextInt(1_000_000).toString().padStart(6, '0')
+        val request = Packet.create(PacketType.PAIR_REQUEST) { put("code", code) }
+        conn.expectPairResponse(request.id)
+        conn.send(request)
+        log.i("Started pairing with ${device.name}")
         return code
     }
 
@@ -321,18 +345,11 @@ class ConduitNode(private val store: AppStore) {
 
     fun isConnected(deviceId: String) = peers.containsKey(deviceId)
 
-    /** The last-known IP of a device, for opening a side channel (e.g. the file stream). */
-    fun ipFor(deviceId: String): String? = known[deviceId]?.ipAddress
+    /** The address of the live authenticated peer for opening feature side channels. */
+    fun ipFor(deviceId: String): String? = peers[deviceId]?.takeIf { it.isAuthenticated }?.remoteAddress
 
-    /**
-     * The AES-256 session key shared with a paired peer, derived from its stored public key.
-     * Deterministic (ECDH), so the file-stream side channel encrypts with the same key the main
-     * session uses, without needing the live connection.
-     */
-    fun sessionKeyFor(deviceId: String): ByteArray? {
-        val pub = store.getPaired(deviceId)?.publicKey ?: return null
-        return try { crypto.deriveSessionKey(pub) } catch (e: Exception) { null }
-    }
+    /** The file-stream key for a live, authenticated session. */
+    fun sessionKeyFor(deviceId: String): ByteArray? = peers[deviceId]?.fileStreamKey
 
     /**
      * Drop the live session with a device and stop auto-reconnecting to it until the user
@@ -358,16 +375,20 @@ class ConduitNode(private val store: AppStore) {
      * identity, leaving the old one orphaned).
      */
     fun forget(deviceId: String) {
-        val conn = peers.remove(deviceId)
+        val (conn, authenticated) = synchronized(pairingLock) {
+            val session = peers.remove(deviceId)
+            val wasAuthenticated = session?.isAuthenticated == true
+            store.removePaired(deviceId)
+            session to wasAuthenticated
+        }
         val dev = known[deviceId]
-        store.removePaired(deviceId)
         known.remove(deviceId)
         suppressReconnect.remove(deviceId)
         // Send the unpair as the final flushed packet so the peer reliably forgets us too and
         // doesn't keep the pairing and immediately try to reconnect/re-pair (mismatched limbo).
         if (conn != null) {
             dev?.let { onPeerDisconnected?.invoke(it) }
-            conn.closeWith(Packet.create(PacketType.UNPAIR))
+            if (authenticated) conn.closeWith(Packet.create(PacketType.UNPAIR)) else conn.close()
         }
         log.i("Forgot device $deviceId")
         onDevicesChanged?.invoke()
@@ -376,6 +397,7 @@ class ConduitNode(private val store: AppStore) {
     fun sendTo(deviceId: String, packet: Packet): Boolean {
         val conn = peers[deviceId]
         if (conn != null) {
+            if (packet.type != PacketType.PING && packet.type != PacketType.PONG && !conn.isAuthenticated) return false
             conn.send(packet)
             return true
         }

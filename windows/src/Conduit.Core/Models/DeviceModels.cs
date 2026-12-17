@@ -25,7 +25,7 @@ public sealed class DeviceInfo
     public DeviceType Type { get; set; } = DeviceType.Unknown;
     public string? IpAddress { get; set; }
     public int TcpPort { get; set; } = ConduitPorts.Tcp;
-    public int Protocol { get; set; } = 1;
+    public int Protocol { get; set; } = ConduitPorts.ProtocolVersion;
 
     /// <summary>Last time we heard a beacon or packet from this device.</summary>
     public DateTimeOffset LastSeen { get; set; } = DateTimeOffset.UtcNow;
@@ -54,5 +54,5 @@ public static class ConduitPorts
     public const int Webcam = 5463;
     public const int Screen = 5464;
     public const int FileStream = 5465; // raw, encrypted bulk file transfer (fast path for big files)
-    public const int ProtocolVersion = 1;
+    public const int ProtocolVersion = 2;
 }

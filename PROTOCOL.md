@@ -1,4 +1,4 @@
-# Conduit Wire Protocol v1
+# Conduit Wire Protocol v2
 
 This document is the single source of truth shared by the Windows and Android apps.
 Both implementations MUST stay in sync with it.
@@ -26,12 +26,13 @@ whenever the app starts. Listeners de-duplicate by `deviceId`.
   "name": "Vaibhav's Galaxy",
   "type": "android",          // "android" | "windows"
   "tcpPort": 5462,
-  "protocol": 1
+  "protocol": 2
 }
 ```
 
-A device that receives a beacon from a **paired** peer immediately opens a TCP session
-to `senderIp:tcpPort` (if not already connected). Unpaired peers just appear in the UI.
+For a remembered pairing, the device with the smaller device ID can dial
+`senderIp:tcpPort` when disconnected. Discovery supplies a connection hint.
+The TCP handshake authenticates the identity.
 
 ## 2. Session framing (TCP 5462)
 
@@ -45,10 +46,10 @@ Every message on the TCP stream is **length-prefixed**:
 +------------------+---------------------------+
 ```
 
-- During the **handshake** (packets `identity`, `pair-request`, `pair-response`),
-  the payload is plaintext UTF-8 JSON.
-- After the shared key is established, every payload is `nonce(12) || ciphertext || tag(16)`
-  where the plaintext is UTF-8 JSON. See §5.
+- The first frame in each direction is an `identity` packet in UTF-8 JSON.
+- Subsequent frames are `nonce(12) || ciphertext || tag(16)`. The first encrypted
+  frame confirms key possession. The remaining frames carry UTF-8 JSON packets,
+  including the pairing exchange. See §5.
 
 ## 3. Packet envelope
 
@@ -67,9 +68,9 @@ Every decrypted payload is a JSON object with this envelope:
 
 | type                  | direction        | body |
 |-----------------------|------------------|------|
-| `identity`            | both (handshake) | `{ deviceId, name, deviceType, protocol, publicKey }` |
-| `pair-request`        | initiator        | `{ publicKey, code }` (code = 6 digits) |
-| `pair-response`       | responder        | `{ accepted: bool, publicKey }` |
+| `identity`            | both (handshake) | `{ deviceId, name, deviceType, protocol, publicKey, challenge }` |
+| `pair-request`        | initiator        | `{ code }` (code = 6 digits) |
+| `pair-response`       | responder        | `{ accepted: bool, requestId }` (request envelope ID) |
 | `ping`                | both             | `{}` |
 | `pong`                | both             | `{}` |
 | `clipboard`           | both             | `{ content, contentType: "text" }` |
@@ -163,38 +164,48 @@ frame: AES-256-GCM block          (nonce||ct||tag; plaintext up to 1 MB)   ← r
 frame: (zero length)              (end of stream)
 ```
 
-The receiver binds the stream to the pending `file-offer` by `transferId` and decrypts with the
-**same per-peer session key** (ECDH → AES-256, re-derived from the peer's stored public key), so the
-fast path is just as end-to-end encrypted as the session and a stranger on the LAN can't inject
-bytes (they can't produce valid GCM blocks). No `file-chunk`/`file-complete` packets are used on this
-path — completion is the zero-length frame, and integrity is per-block GCM authentication plus the
-byte count matching the offered `size`.
+The receiver looks up the pending `file-offer` by `transferId` and obtains the
+dedicated file-stream key from the sender's live authenticated session. A zero-length
+frame marks completion. Each block has a GCM tag, and the receiver checks the byte
+count against the offered `size`.
 
 ## 5. Encryption
 
-Key exchange uses **ECDH over NIST P-256** (natively available on both .NET and Android's
-`java.security`). Public keys are exchanged as base64 SubjectPublicKeyInfo (X.509) DER.
+1. Both sides send an `identity` packet with a fresh random 32-byte base64
+   `challenge` and their long-term public key. Public keys use standard padded
+   base64 of DER SubjectPublicKeyInfo with the named P-256 curve and an uncompressed point.
+2. Each side validates the identity and rejects a key that differs from the one
+   stored for a paired device ID. The TCP client also verifies the expected device ID.
+3. Compute `sharedKey = SHA-256(ECDH(localPrivate, peerPublic))` and
+   `context = SHA-256(SHA-256(clientIdentity) || SHA-256(serverIdentity))`.
+   The identity inputs are the original frame payload bytes.
+4. Derive three 256-bit keys using SP 800-108 counter mode with HMAC-SHA256,
+   `sharedKey` as the key and `context` as the context. The exact ASCII labels are
+   `Conduit/2 client-to-server`, `Conduit/2 server-to-client`, and `Conduit/2 file-stream`.
+5. Each side sends the ASCII plaintext `Conduit/2 key confirmation` under its
+   outbound key. Each side verifies the incoming frame under its inbound key
+   before permitting packet exchange. Each AES-256-GCM frame uses a random
+   12-byte nonce and a 16-byte tag.
 
-1. On connect, both sides send `identity` including their base64 **public key**.
-2. Each side computes the shared secret via ECDH(ourPrivate, theirPublic).
-3. The AES-256 key = SHA-256(sharedSecret).
-4. Every post-handshake frame: `nonce = random(12)`, `ct = AES-256-GCM(key, nonce, json)`,
-   frame payload = `nonce || ct || tag`.
+A live TCP socket is connected. A session can exchange encrypted packets after key
+confirmation. A session is authenticated when the confirmed public key also matches
+the locally stored pairing. Feature traffic and remote unpairing require authentication.
 
 ## 6. Pairing handshake (first meeting)
 
 ```
-A ──identity──▶ B          (exchange deviceId + publicKey)
-A ◀──identity── B
+A ◀── identity and key confirmation ──▶ B
 A ──pair-request(code)──▶ B   A shows the 6-digit code
                               B shows the same code; user taps "Pair"
 A ◀──pair-response(accepted)── B
-        both persist the peer in their trusted store
+        each persists the verified handshake key for the peer
 ```
 
-After pairing, reconnections skip straight to `identity` → encrypted session.
+A pairing response must refer to a pending request on the same connection.
+An existing pairing retains its pinned key until it is forgotten. A reconnect
+with that key performs fresh key confirmation and needs no pairing prompt.
 
 ## 7. Versioning
 
-`protocol` is an integer. A device rejects sessions whose `protocol` it does not support
-and sends an `error` packet with code `unsupported-protocol`.
+`protocol` must be the integer 2. Version 2 rejects earlier handshakes and
+retains existing valid P-256 pairings when both peers upgrade.

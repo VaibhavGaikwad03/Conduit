@@ -1,9 +1,11 @@
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using Conduit.Core.Logging;
 using Conduit.Core.Models;
 using Conduit.Core.Protocol;
 using Conduit.Core.Security;
+using Conduit.Core.Storage;
 using Serilog;
 
 namespace Conduit.Core.Networking;
@@ -20,49 +22,95 @@ public sealed class PeerConnection : IAsyncDisposable
     private readonly CryptoService _crypto;
     private readonly DeviceInfo _self;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private SessionCipher? _cipher;
-    private CancellationTokenSource? _cts;
+    private readonly AppStore _store;
+    private readonly string? _expectedPeerId;
+    private readonly TaskCompletionSource _handshakeFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile SessionCipher? _sendCipher;
+    private SessionCipher? _receiveCipher;
+    private byte[]? _fileStreamKey;
+    private int _closed;
+    private string? _pendingPairRequest;
 
     public DeviceInfo? Peer { get; private set; }
-    public bool IsHandshaked => _cipher is not null;
+    internal string? PeerPublicKey { get; private set; }
+    internal string? RemoteAddress { get; }
+    public bool IsConnected => Volatile.Read(ref _closed) == 0;
+    public bool IsEncrypted => IsConnected && _sendCipher is not null;
+    public bool IsAuthenticated => IsEncrypted && Peer is { } peer &&
+        _store.GetPaired(peer.DeviceId) is { } paired && paired.PublicKey == PeerPublicKey;
+
+    internal byte[]? FileStreamKey => IsAuthenticated ? _fileStreamKey?.ToArray() : null;
+    internal Task HandshakeFinished => _handshakeFinished.Task;
+
+    private static ReadOnlySpan<byte> KeyConfirmation => "Conduit/2 key confirmation"u8;
 
     public event EventHandler<Packet>? PacketReceived;
     public event EventHandler<DeviceInfo>? Handshaked;
     public event EventHandler? Disconnected;
 
-    public PeerConnection(TcpClient client, CryptoService crypto, DeviceInfo self)
+    public PeerConnection(TcpClient client, CryptoService crypto, DeviceInfo self, AppStore store,
+        string? expectedPeerId = null)
     {
         _client = client;
         _client.NoDelay = true;
         _stream = client.GetStream();
+        var address = (client.Client.RemoteEndPoint as System.Net.IPEndPoint)?.Address;
+        RemoteAddress = address is { IsIPv4MappedToIPv6: true }
+            ? address.MapToIPv4().ToString()
+            : address?.ToString();
         _crypto = crypto;
         _self = self;
+        _store = store;
+        _expectedPeerId = expectedPeerId;
     }
 
     /// <summary>Run the handshake then loop reading packets until the peer disconnects.</summary>
     public async Task RunAsync(CancellationToken external)
     {
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(external);
-        var ct = _cts.Token;
         try
         {
-            await SendIdentityAsync(ct).ConfigureAwait(false);
-            await ReceiveIdentityAsync(ct).ConfigureAwait(false);
-            await ReadLoopAsync(ct).ConfigureAwait(false);
+            try
+            {
+                using var handshake = CancellationTokenSource.CreateLinkedTokenSource(external);
+                handshake.CancelAfter(TimeSpan.FromSeconds(10));
+                await HandshakeAsync(handshake.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!external.IsCancellationRequested)
+            {
+                _log.Warning("Rejected session: handshake timed out");
+                return;
+            }
+            catch (InvalidDataException ex)
+            {
+                _log.Warning("Rejected session: {Reason}", ex.Message);
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log.Warning("Rejected session: malformed or incomplete handshake ({ErrorType})", ex.GetType().Name);
+                return;
+            }
+            _log.Information("Encrypted session established (authenticated={Authenticated})", IsAuthenticated);
+            Handshaked?.Invoke(this, Peer!);
+            _handshakeFinished.TrySetResult();
+            await ReadLoopAsync(external).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { /* expected on shutdown */ }
         catch (Exception ex)
         {
-            _log.Warning(ex, "Session with {Peer} ended with error", Peer);
+            if (IsConnected && !external.IsCancellationRequested)
+                _log.Warning(ex, "Session with {Peer} ended with error", Peer);
         }
         finally
         {
+            await DisposeAsync().ConfigureAwait(false);
+            _handshakeFinished.TrySetResult();
             _log.Information("Disconnected from {Peer}", Peer);
             Disconnected?.Invoke(this, EventArgs.Empty);
         }
     }
 
-    private async Task SendIdentityAsync(CancellationToken ct)
+    private async Task HandshakeAsync(CancellationToken ct)
     {
         var identity = Packet.Create(PacketType.Identity, b =>
         {
@@ -71,39 +119,96 @@ public sealed class PeerConnection : IAsyncDisposable
             b["deviceType"] = "windows";
             b["protocol"] = ConduitPorts.ProtocolVersion;
             b["publicKey"] = _crypto.PublicKeyBase64;
+            b["challenge"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
         });
-        // Handshake frames are plaintext (no session key yet).
-        await FrameCodec.WriteFrameAsync(_stream, Encoding.UTF8.GetBytes(identity.ToJson()), ct)
-            .ConfigureAwait(false);
-        _log.Debug("Sent identity");
-    }
-
-    private async Task ReceiveIdentityAsync(CancellationToken ct)
-    {
+        byte[] localIdentity = Encoding.UTF8.GetBytes(identity.ToJson());
+        await FrameCodec.WriteFrameAsync(_stream, localIdentity, ct).ConfigureAwait(false);
         var frame = await FrameCodec.ReadFrameAsync(_stream, ct).ConfigureAwait(false)
                     ?? throw new IOException("Peer closed during handshake");
         var packet = Packet.FromJson(Encoding.UTF8.GetString(frame));
         if (packet.Type != PacketType.Identity)
-            throw new InvalidDataException($"Expected identity, got {packet.Type}");
+            throw new InvalidDataException("Expected an identity packet");
+        if (packet.GetLong("protocol") != ConduitPorts.ProtocolVersion)
+            throw new InvalidDataException("Unsupported handshake protocol version");
 
+        string? peerId = packet.GetString("deviceId");
+        if (string.IsNullOrWhiteSpace(peerId) || peerId == _self.DeviceId ||
+            (_expectedPeerId is not null && peerId != _expectedPeerId))
+            throw new InvalidDataException("Missing or unexpected peer device ID");
         string peerKey = packet.GetString("publicKey")
                          ?? throw new InvalidDataException("Identity missing publicKey");
+        CheckPairedKey(peerId, peerKey);
+        var challenge = packet.GetString("challenge");
+        if (challenge?.Length != 44 || !Convert.TryFromBase64String(challenge, new byte[32], out int size)
+            || size != 32)
+            throw new InvalidDataException("Missing or invalid handshake challenge");
+
+        byte[] sharedKey;
+        try { sharedKey = _crypto.DeriveSharedKey(peerKey); }
+        catch (Exception ex) when (ex is CryptographicException or FormatException or ArgumentException)
+        {
+            throw new InvalidDataException("Invalid peer public key");
+        }
+
+        // Both sides hash the original wire bytes in client, server order.
+        bool isClient = _expectedPeerId is not null;
+        byte[] localHash = SHA256.HashData(localIdentity);
+        byte[] remoteHash = SHA256.HashData(frame);
+        byte[] transcriptHash = SHA256.HashData(isClient ? [.. localHash, .. remoteHash] : [.. remoteHash, .. localHash]);
+        SessionCipher sendCipher;
+        SessionCipher receiveCipher;
+        byte[] fileStreamKey;
+        try
+        {
+            var clientCipher = new SessionCipher(CryptoService.DeriveSessionKey(sharedKey, "Conduit/2 client-to-server"u8, transcriptHash));
+            var serverCipher = new SessionCipher(CryptoService.DeriveSessionKey(sharedKey, "Conduit/2 server-to-client"u8, transcriptHash));
+            (sendCipher, receiveCipher) = isClient ? (clientCipher, serverCipher) : (serverCipher, clientCipher);
+            fileStreamKey = CryptoService.DeriveSessionKey(sharedKey, "Conduit/2 file-stream"u8, transcriptHash);
+        }
+        finally { CryptographicOperations.ZeroMemory(sharedKey); }
+
+        await FrameCodec.WriteFrameAsync(_stream, sendCipher.Encrypt(KeyConfirmation.ToArray()), ct).ConfigureAwait(false);
+        var proof = await FrameCodec.ReadFrameAsync(_stream, ct).ConfigureAwait(false);
+        try
+        {
+            if (proof is null || proof.Length != KeyConfirmation.Length + SessionCipher.Overhead ||
+                !receiveCipher.Decrypt(proof).AsSpan().SequenceEqual(KeyConfirmation))
+                throw new InvalidDataException("Missing or invalid peer key confirmation");
+        }
+        catch (CryptographicException)
+        {
+            throw new InvalidDataException("Invalid peer key confirmation");
+        }
+        CheckPairedKey(peerId, peerKey);
 
         Peer = new DeviceInfo
         {
-            DeviceId = packet.GetString("deviceId") ?? "unknown",
+            DeviceId = peerId,
             Name = packet.GetString("name") ?? "Unknown",
             Type = packet.GetString("deviceType") == "android" ? DeviceType.Android : DeviceType.Windows,
-            IpAddress = (_client.Client.RemoteEndPoint as System.Net.IPEndPoint)?.Address.ToString(),
-            Protocol = packet.GetInt("protocol", 1),
+            IpAddress = RemoteAddress,
+            Protocol = ConduitPorts.ProtocolVersion,
             State = ConnectionState.Connected
         };
+        PeerPublicKey = peerKey;
+        _fileStreamKey = fileStreamKey;
+        _receiveCipher = receiveCipher;
+        _sendCipher = sendCipher;
+    }
 
-        byte[] sessionKey = _crypto.DeriveSessionKey(peerKey);
-        _cipher = new SessionCipher(sessionKey);
+    private void CheckPairedKey(string peerId, string peerKey)
+    {
+        if (_store.GetPaired(peerId) is { } paired && paired.PublicKey != peerKey)
+            throw new InvalidDataException("Public key does not match the stored pairing");
+    }
 
-        _log.Information("Handshake complete with {Peer}; session encrypted", Peer);
-        Handshaked?.Invoke(this, Peer);
+    internal void ExpectPairResponse(string requestId) => Volatile.Write(ref _pendingPairRequest, requestId);
+
+    internal bool ConsumePairResponse(string? requestId)
+    {
+        var pending = Volatile.Read(ref _pendingPairRequest);
+        return pending is not null && pending == requestId &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _pendingPairRequest, null, pending), pending);
     }
 
     private async Task ReadLoopAsync(CancellationToken ct)
@@ -120,7 +225,7 @@ public sealed class PeerConnection : IAsyncDisposable
             Packet packet;
             try
             {
-                byte[] plain = _cipher!.Decrypt(frame);
+                byte[] plain = _receiveCipher!.Decrypt(frame);
                 packet = Packet.FromJson(Encoding.UTF8.GetString(plain));
             }
             catch (Exception ex)
@@ -145,10 +250,10 @@ public sealed class PeerConnection : IAsyncDisposable
     /// <summary>Encrypt and send a packet to the peer.</summary>
     public async Task SendAsync(Packet packet, CancellationToken ct = default)
     {
-        if (_cipher is null)
+        if (!IsEncrypted || _sendCipher is not { } cipher)
             throw new InvalidOperationException("Cannot send before handshake completes");
 
-        byte[] cipherFrame = _cipher.Encrypt(Encoding.UTF8.GetBytes(packet.ToJson()));
+        byte[] cipherFrame = cipher.Encrypt(Encoding.UTF8.GetBytes(packet.ToJson()));
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -161,13 +266,10 @@ public sealed class PeerConnection : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        _cts?.Cancel();
-        try { _stream.Dispose(); } catch { /* ignore */ }
-        try { _client.Dispose(); } catch { /* ignore */ }
-        _writeLock.Dispose();
-        _cts?.Dispose();
-        await Task.CompletedTask;
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+            _client.Dispose();
+        return ValueTask.CompletedTask;
     }
 }
